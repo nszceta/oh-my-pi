@@ -33,6 +33,8 @@ export interface LedgerEntry {
 	digest: string;
 	exactDigest: string;
 	role: Message["role"];
+	/** True when `agy` itself produced this assistant step (`api === "antigravity-acp"`). */
+	nativeAssistant?: boolean;
 	parts?: LedgerPart[];
 	/** Agy's native turn identity also survives local elision of the message's content. */
 	turnDigest?: string;
@@ -134,6 +136,7 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 			digest: transcriptDigest([message]),
 			exactDigest: exactMessageDigest(message, parts),
 			role: message.role,
+			nativeAssistant: message.role === "assistant" && message.api === "antigravity-acp" ? true : undefined,
 			parts,
 			turnDigest:
 				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
@@ -155,6 +158,18 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+	}
+	// agy owns its own native assistant steps (thinking, text, and original tool-call arguments).
+	// Local in-place rewrites on those messages (e.g. tool_call hook argument rewrites in
+	// agent-loop, secret redaction, or shaking) preserve the live turn as long as the tool-call
+	// `{ id, name }` sequence is unchanged.
+	if (
+		entry.nativeAssistant &&
+		message.role === "assistant" &&
+		message.api === "antigravity-acp" &&
+		entry.digest === transcriptDigest([message])
+	) {
+		return true;
 	}
 	const parts = ledgerParts(message);
 	if (entry.exactDigest === exactMessageDigest(message, parts)) return true;
