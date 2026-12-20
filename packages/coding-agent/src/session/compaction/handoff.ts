@@ -65,6 +65,12 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** True for background speculative/bridge runs that must never share the live provider session. */
 	speculative?: boolean;
+	/**
+	 * True when invoked synchronously at an agent turn boundary (e.g. `onTurnEnd` mid-run
+	 * auto-compaction) where `agent.state.isStreaming` is still true while no model step is
+	 * in flight.
+	 */
+	liveTurnBoundary?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -91,6 +97,11 @@ export interface SessionHandoffHost {
 	): { context: Context; options: SimpleStreamOptions };
 	/** See `AgentSession.releaseSideSession`. */
 	releaseSideSession(sessionId: string): void;
+	/**
+	 * True when the live stateful provider host for `sessionId` can accept a direct turn without
+	 * colliding with an active step or queued sibling tool calls.
+	 */
+	canReuseLiveSession?(model: Model, sessionId: string): boolean;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -113,7 +124,15 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, speculative, onAttempt }: HandoffGenerationOptions,
+		{
+			model,
+			signal: cancelSignal,
+			messages,
+			autoTriggered,
+			speculative,
+			liveTurnBoundary,
+			onAttempt,
+		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -142,14 +161,18 @@ export class SessionHandoff {
 			// more turn over the same prefix.
 			const sameModel = modelsAreEqual(model, this.#host.agent.state.model);
 			// On antigravity-acp, forking to a :side: session allocates a new agy Conversation ID with 0%
-			// prompt-cache hit. A non-speculative handoff over the live transcript on the active model
-			// while idle reuses the live AgyHost so planTurn resumes the warm conversation instead.
+			// prompt-cache hit and forces full transcript replay (which can also exceed maxReplayBytes).
+			// Reuse the live AgyHost when idle or at a synchronous turn boundary (e.g. mid-run onTurnEnd
+			// auto-compaction where agent.state.isStreaming is still true while no model step is active),
+			// as long as the live host has no active step or queued sibling tool calls.
+			const liveIdleOrTurnBoundary = !this.#host.agent.state.isStreaming || liveTurnBoundary === true;
 			const reuseLiveSession =
 				model.api === "antigravity-acp" &&
 				sameModel &&
 				!speculative &&
-				!this.#host.agent.state.isStreaming &&
-				isLiveTranscriptSnapshot(messages, this.#host.agent.state.messages);
+				liveIdleOrTurnBoundary &&
+				isLiveTranscriptSnapshot(messages, this.#host.agent.state.messages) &&
+				(this.#host.canReuseLiveSession?.(model, cacheSessionId) ?? true);
 			const requestSessionId = reuseLiveSession ? cacheSessionId : `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,

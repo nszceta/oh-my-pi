@@ -334,6 +334,15 @@ export class AgyHost implements ProviderSessionState {
 		return this.#turn !== undefined || this.#pending !== undefined || this.#step !== undefined;
 	}
 
+	/**
+	 * True when no step is in flight, no interruption is draining, and no sibling tool calls are
+	 * queued behind a parked call, so a synchronous turn-boundary side turn (e.g. handoff
+	 * compaction) can resume this live conversation directly.
+	 */
+	get canAcceptLiveTurn(): boolean {
+		return this.#step === undefined && this.#queued.length === 0 && this.#interruption === undefined;
+	}
+
 	/** True when this host has a live ACP process ready for reuse with matching MCP tools, cwd, and credentials. */
 	matchesWarmProcess(cwd: string, toolsKey: string, credentialVersion?: string): boolean {
 		const agy = this.#process;

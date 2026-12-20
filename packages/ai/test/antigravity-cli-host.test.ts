@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
+import { antigravityCliCanReuseLiveSession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import {
 	conversationStorePath,
 	readConversationCheckpoint,
@@ -1282,6 +1283,69 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			expect(finished.output.stopReason).toBe("stop");
 			expect(harness.transports[0]!.closed).toBe(false);
 		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("reports canAcceptLiveTurn true for a single parked tool call and false for queued sibling calls or an in-flight step", async () => {
+		const harness = new Harness();
+		const inflightEntered = Promise.withResolvers<void>();
+		const holdStep = Promise.withResolvers<void>();
+		const nonAcpModel = testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5");
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						announce(options, sessionId, "t2");
+						const first = options.onCall("read_file", { AbsolutePath: "a" }, sessionId);
+						const second = options.onCall("read_file", { AbsolutePath: "b" }, sessionId);
+						await Promise.all([first, second]);
+						inflightEntered.resolve();
+						await holdStep.promise;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		const sessions = new Map([["antigravity-acp:sess-1", host]]);
+		try {
+			expect(host.canAcceptLiveTurn).toBe(true);
+			expect(antigravityCliCanReuseLiveSession(model, sessions, "sess-1")).toBe(true);
+			expect(antigravityCliCanReuseLiveSession(nonAcpModel, sessions, "sess-1")).toBe(false);
+
+			const messages: Message[] = [user("read a and b")];
+			// First call parks while sibling call `b` stays queued behind it.
+			const firstCall = await step(harness, host, messages);
+			expect(host.canAcceptLiveTurn).toBe(false);
+			expect(antigravityCliCanReuseLiveSession(model, sessions, "sess-1")).toBe(false);
+
+			// Answering the first call pops the last sibling, leaving zero queued siblings.
+			messages.push(firstCall.output, readResult(firstCall, "A"));
+			const secondCall = await step(harness, host, messages);
+			expect(host.canAcceptLiveTurn).toBe(true);
+			expect(antigravityCliCanReuseLiveSession(model, sessions, "sess-1")).toBe(true);
+
+			// While a step is actively in flight, live reuse is blocked until it settles.
+			messages.push(secondCall.output, readResult(secondCall, "B"));
+			const inflight = step(harness, host, messages);
+			await inflightEntered.promise;
+			expect(host.canAcceptLiveTurn).toBe(false);
+			expect(antigravityCliCanReuseLiveSession(model, sessions, "sess-1")).toBe(false);
+
+			holdStep.resolve();
+			const finished = await inflight;
+			expect(finished.output.stopReason).toBe("stop");
+			expect(host.canAcceptLiveTurn).toBe(true);
+			expect(antigravityCliCanReuseLiveSession(model, sessions, "sess-1")).toBe(true);
+		} finally {
+			holdStep.resolve();
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}

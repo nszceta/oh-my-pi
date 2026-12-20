@@ -202,6 +202,21 @@ export function antigravityCliReplayedDigests(
 	return state instanceof AgyHost ? state.replayedDigests() : undefined;
 }
 
+/**
+ * True when the live `antigravity-acp` host for `sessionId` can accept a direct turn without
+ * colliding with an active step, draining interruption, or queued sibling tool calls (or when no
+ * host is active yet).
+ */
+export function antigravityCliCanReuseLiveSession(
+	model: Model | undefined,
+	sessions: ReadonlyMap<string, ProviderSessionState> | undefined,
+	sessionId: string,
+): boolean {
+	if (model?.api !== "antigravity-acp") return false;
+	const state = sessions?.get(sessionKey(sessionId));
+	return state instanceof AgyHost ? state.canAcceptLiveTurn : true;
+}
+
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
 	model: Model<"antigravity-acp">,
