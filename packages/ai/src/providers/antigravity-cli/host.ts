@@ -55,6 +55,7 @@ import {
 import {
 	chunkInputBlocks,
 	inputBlocks,
+	inspectToolResultForBudget,
 	type Ledger,
 	lateToolResultPrompt,
 	latestConversationId,
@@ -111,6 +112,12 @@ export interface AgyStepOptions {
 	 * When bwrap is missing or cannot start here, agy runs unsandboxed with a logged warning.
 	 */
 	sandbox?: boolean;
+	/**
+	 * Persist oversized tool-result text into the session's artifact store and return a recoverable
+	 * reference (e.g. `local://N.log`). When omitted or unavailable, the host spills to a file under
+	 * `geminiDir` so complete output is never discarded.
+	 */
+	saveArtifact?: (content: string) => Promise<string | undefined>;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -174,6 +181,10 @@ export interface AgyHostOptions {
 	schedule?: AgyScheduler;
 	/** Per-prompt UTF-8 byte ceiling override for chunked replay tests. */
 	chunkBytes?: number;
+	/** Per-tool UTF-8 byte budget overrides for tool results delivered to agy. */
+	toolResultBudgets?: Readonly<Record<string, number>>;
+	/** Override the MCP inline threshold before routing text to ACP `<tool_result>` prompt blocks. */
+	mcpInlineBytes?: number;
 }
 
 interface AgyProcess extends AgyTransport {
@@ -254,7 +265,8 @@ interface Turn {
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	#geminiDir = "";
-	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes">> & Pick<AgyHostOptions, "chunkBytes">;
+	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes" | "toolResultBudgets" | "mcpInlineBytes">> &
+		Pick<AgyHostOptions, "chunkBytes" | "toolResultBudgets" | "mcpInlineBytes">;
 	/** Conversations this host created, by the account directory holding them. */
 	readonly #ownedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
@@ -299,6 +311,8 @@ export class AgyHost implements ProviderSessionState {
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
 			chunkBytes: options.chunkBytes,
+			toolResultBudgets: options.toolResultBudgets,
+			mcpInlineBytes: options.mcpInlineBytes,
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -529,12 +543,15 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
+					const lateName = pending?.name ?? agyToolName(context.messages, plan.toolResult);
+					const artifactRef = await this.#resolveToolResultArtifactRef(plan.toolResult, lateName, options);
+					step.controller.signal.throwIfAborted();
 					const chunks = chunkInputBlocks(
 						[
-							...lateToolResultPrompt(
-								plan.toolResult,
-								pending?.name ?? agyToolName(context.messages, plan.toolResult),
-							),
+							...lateToolResultPrompt(plan.toolResult, lateName, {
+								artifactRef,
+								budgets: this.#options.toolResultBudgets,
+							}),
 							...plan.input.flatMap(inputBlocks),
 						],
 						replayOptions,
@@ -542,8 +559,19 @@ export class AgyHost implements ProviderSessionState {
 					await this.#deliverPrompts(chunks, model.id, step);
 				} else {
 					pending?.expiry.cancel();
+					const artifactRef =
+						plan.toolResult && pending
+							? await this.#resolveToolResultArtifactRef(plan.toolResult, pending.name, options)
+							: undefined;
+					step.controller.signal.throwIfAborted();
 					const delivery =
-						plan.toolResult && pending ? toolResultDelivery(plan.toolResult, pending.name) : undefined;
+						plan.toolResult && pending
+							? toolResultDelivery(plan.toolResult, pending.name, {
+									artifactRef,
+									budgets: this.#options.toolResultBudgets,
+									mcpInlineBytes: this.#options.mcpInlineBytes,
+								})
+							: undefined;
 					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
 					if (steer.length > 0) {
 						if (!pending && !this.#turn) {
@@ -636,6 +664,47 @@ export class AgyHost implements ProviderSessionState {
 		if (!this.#process || this.hasPendingTurn) return false;
 		this.#armIdleStop();
 		return true;
+	}
+
+	async #resolveToolResultArtifactRef(
+		result: ToolResultMessage,
+		name: string,
+		options: AgyStepOptions,
+	): Promise<string | undefined> {
+		const inspected = inspectToolResultForBudget(result, name, {
+			budgets: this.#options.toolResultBudgets,
+		});
+		if (!inspected.exceedsBudget) return undefined;
+		if (inspected.existingArtifactRef) return inspected.existingArtifactRef;
+		if (options.saveArtifact) {
+			try {
+				const ref = await options.saveArtifact(inspected.fullText);
+				if (ref) return ref;
+			} catch (error) {
+				logger.warn("Antigravity CLI failed to save tool result artifact", {
+					tool: name,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		return this.#writeFallbackToolResultSpill(result.toolCallId, inspected.fullText);
+	}
+
+	async #writeFallbackToolResultSpill(toolCallId: string, fullText: string): Promise<string | undefined> {
+		if (!this.#geminiDir) return undefined;
+		const spillDir = path.join(this.#geminiDir, "tool-results");
+		const safeId = toolCallId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "result";
+		const filePath = path.join(spillDir, `${safeId}-${crypto.randomUUID().slice(0, 8)}.log`);
+		try {
+			await Bun.write(filePath, fullText);
+			return filePath;
+		} catch (error) {
+			logger.warn("Antigravity CLI failed to write fallback tool result spill", {
+				filePath,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
+		}
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {

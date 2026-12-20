@@ -770,6 +770,11 @@ export interface StreamOptions {
 	 */
 	agySandbox?: boolean;
 	/**
+	 * Antigravity CLI: persist oversized tool-result text into the session's artifact store
+	 * and return a recoverable reference (e.g. `local://N.log`). Ignored by other providers.
+	 */
+	agySaveArtifact?: (content: string) => Promise<string | undefined>;
+	/**
 	 * Gemini: stream function-call arguments as they are generated, on models whose
 	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
 	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
