@@ -65,11 +65,19 @@ async function plantPreAiuNanoDatabase(): Promise<void> {
 	legacy.close();
 }
 
-function hasAiuNanoColumn(database: Database): boolean {
+function hasColumn(database: Database, columnName: string): boolean {
 	return database
 		.query<{ name: string }, []>("PRAGMA table_info(messages)")
 		.all()
-		.some(column => column.name === "aiu_nano");
+		.some(column => column.name === columnName);
+}
+
+function hasTable(database: Database, tableName: string): boolean {
+	return (
+		database
+			.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+			.get(tableName) !== null
+	);
 }
 
 describe("dashboard queries against a pre-aiu_nano schema", () => {
@@ -81,12 +89,18 @@ describe("dashboard queries against a pre-aiu_nano schema", () => {
 
 		expect(overview.overall.totalRequests).toBe(1);
 		expect(overview.overall.totalAiuNano).toBeNull();
+		expect(overview.overall.totalReasoningTokens).toBeNull();
+		expect(overview.overall.avgContextTokens).toBeNull();
+		expect(overview.overall.maxContextTokens).toBeNull();
 		expect(models.byModel).toHaveLength(1);
 		expect(models.byModel[0]?.totalRequests).toBe(1);
 
 		const opened = db.currentDb();
 		expect(opened).not.toBeNull();
-		expect(hasAiuNanoColumn(opened!)).toBe(true);
+		expect(hasColumn(opened!, "aiu_nano")).toBe(true);
+		expect(hasColumn(opened!, "context_tokens")).toBe(true);
+		expect(hasColumn(opened!, "reasoning_tokens")).toBe(true);
+		expect(hasTable(opened!, "compactions")).toBe(true);
 
 		await expect(refreshRollups()).resolves.toBeUndefined();
 	});
@@ -110,7 +124,10 @@ describe("dashboard queries against a pre-aiu_nano schema", () => {
 			const models = await getModelDashboardStats("all");
 			expect(overview.overall.totalRequests).toBe(1);
 			expect(models.byModel[0]?.totalRequests).toBe(1);
-			expect(hasAiuNanoColumn(db.currentDb()!)).toBe(true);
+			expect(hasColumn(db.currentDb()!, "aiu_nano")).toBe(true);
+			expect(hasColumn(db.currentDb()!, "context_tokens")).toBe(true);
+			expect(hasColumn(db.currentDb()!, "reasoning_tokens")).toBe(true);
+			expect(hasTable(db.currentDb()!, "compactions")).toBe(true);
 			await expect(refreshRollups()).resolves.toBeUndefined();
 		});
 	}, 20_000);

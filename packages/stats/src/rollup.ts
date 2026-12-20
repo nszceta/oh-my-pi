@@ -57,10 +57,10 @@ const DAY_MS = 24 * HOUR_MS;
  * Bump when the rollup schema or fact definitions change: the tables are then
  * dropped and every hour is rebuilt from the raw tables.
  */
-const ROLLUP_VERSION = "4";
+const ROLLUP_VERSION = "5";
 const ROLLUP_VERSION_KEY = "rollup_version";
 /** Bump when the dirty-marking triggers change; they are then recreated in place. */
-const TRIGGER_VERSION = "4";
+const TRIGGER_VERSION = "5";
 const TRIGGER_VERSION_KEY = "rollup_triggers_version";
 /**
  * `tool_agent_rollup` (tool-result characters per hour and agent type) is built
@@ -109,6 +109,10 @@ function messageFacts(bucketExpr: string, p: string): string {
 		SUM(${p}cache_read_tokens) AS cache_read_tokens,
 		SUM(${p}cache_write_tokens) AS cache_write_tokens,
 		SUM(${p}total_tokens) AS total_tokens,
+		SUM(${p}reasoning_tokens) AS reasoning_tokens,
+		TOTAL(${p}context_tokens) AS context_tokens_sum,
+		COUNT(${p}context_tokens) AS context_tokens_n,
+		MAX(${p}context_tokens) AS max_context_tokens,
 		TOTAL(${p}premium_requests) AS premium_requests,
 		SUM(${p}aiu_nano) AS aiu_nano,
 		TOTAL(${p}cost_total) AS cost_total,
@@ -131,7 +135,8 @@ function messageFacts(bucketExpr: string, p: string): string {
 }
 
 const MESSAGE_ROLLUP_COLUMNS = `bucket, ${MESSAGE_DIMENSIONS}, requests, failed, input_tokens, output_tokens,
-	cache_read_tokens, cache_write_tokens, total_tokens, premium_requests, aiu_nano, cost_total, cost_input, cost_output,
+	cache_read_tokens, cache_write_tokens, total_tokens, reasoning_tokens, context_tokens_sum, context_tokens_n,
+	max_context_tokens, premium_requests, aiu_nano, cost_total, cost_input, cost_output,
 	cost_cache_read, cost_cache_write, unpriced, cached_prompt_cost, no_cache_input_cost, duration_sum, duration_n,
 	ttft_sum, ttft_n, tps_sum, tps_n, first_ts, last_ts`;
 
@@ -186,7 +191,7 @@ function toolAgentFacts(bucketExpr: string): string {
 	return `${bucketExpr} AS bucket, agent_type, SUM(COALESCE(result_chars, 0)) AS result_chars`;
 }
 
-/** Per-transcript facts over `messages` (qualified by `p`); tool calls counted by subquery. */
+/** Per-transcript facts over `messages` (qualified by `p`); tool calls and compactions counted by subquery. */
 function sessionFacts(p: string): string {
 	return `
 		${p}session_file AS session_file,
@@ -197,11 +202,14 @@ function sessionFacts(p: string): string {
 		TOTAL(${p}cost_total) AS cost_total,
 		SUM(${unpricedRequestSql(p)}) AS unpriced,
 		GROUP_CONCAT(DISTINCT ${p}model) AS models,
-		(SELECT COUNT(*) FROM tool_calls tc WHERE tc.session_file = ${p}session_file) AS tool_calls`;
+		(SELECT COUNT(*) FROM tool_calls tc WHERE tc.session_file = ${p}session_file) AS tool_calls,
+		MAX(${p}context_tokens) AS max_context_tokens,
+		SUM(${p}reasoning_tokens) AS reasoning_tokens,
+		(SELECT COUNT(*) FROM compactions c WHERE c.session_file = ${p}session_file) AS compactions`;
 }
 
 const SESSION_ROLLUP_COLUMNS =
-	"session_file, requests, started_at, ended_at, total_tokens, cost_total, unpriced, models, tool_calls";
+	"session_file, requests, started_at, ended_at, total_tokens, cost_total, unpriced, models, tool_calls, max_context_tokens, reasoning_tokens, compactions";
 /** Dirty transcripts rolled per dirty hour in one refresh batch. */
 const SESSIONS_PER_HOUR = 16;
 /** Above this many dirty transcripts, session reads use stale rows instead of scanning raw. */
@@ -252,6 +260,10 @@ export function ensureRollupSchema(database: Database): void {
 				cache_read_tokens INTEGER NOT NULL,
 				cache_write_tokens INTEGER NOT NULL,
 				total_tokens INTEGER NOT NULL,
+				reasoning_tokens INTEGER,
+				context_tokens_sum REAL NOT NULL,
+				context_tokens_n INTEGER NOT NULL,
+				max_context_tokens INTEGER,
 				premium_requests REAL NOT NULL,
 				aiu_nano REAL,
 				cost_total REAL NOT NULL,
@@ -298,7 +310,10 @@ export function ensureRollupSchema(database: Database): void {
 				cost_total REAL NOT NULL,
 				unpriced INTEGER NOT NULL,
 				models TEXT,
-				tool_calls INTEGER NOT NULL
+				tool_calls INTEGER NOT NULL,
+				max_context_tokens INTEGER,
+				reasoning_tokens INTEGER,
+				compactions INTEGER NOT NULL DEFAULT 0
 			) WITHOUT ROWID;
 			CREATE TABLE IF NOT EXISTS session_dirty (session_file TEXT PRIMARY KEY) WITHOUT ROWID;
 			CREATE TABLE IF NOT EXISTS tool_agent_rollup (
@@ -325,6 +340,17 @@ export function ensureRollupSchema(database: Database): void {
 					database.run(`CREATE TRIGGER rollup_dirty_${table}_${event} ${body}`);
 				}
 			}
+			const markSessionDirty = (row: "NEW" | "OLD") =>
+				`INSERT INTO session_dirty (session_file)
+					SELECT ${row}.session_file WHERE ${row}.session_file NOT IN (SELECT session_file FROM session_dirty);`;
+			for (const [event, body] of Object.entries({
+				insert: `AFTER INSERT ON compactions BEGIN ${markSessionDirty("NEW")} END`,
+				delete: `AFTER DELETE ON compactions BEGIN ${markSessionDirty("OLD")} END`,
+				update: `AFTER UPDATE ON compactions BEGIN ${markSessionDirty("OLD")} ${markSessionDirty("NEW")} END`,
+			})) {
+				database.run(`DROP TRIGGER IF EXISTS rollup_dirty_compactions_${event}`);
+				database.run(`CREATE TRIGGER rollup_dirty_compactions_${event} ${body}`);
+			}
 			database
 				.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
 				.run(TRIGGER_VERSION_KEY, TRIGGER_VERSION);
@@ -336,7 +362,9 @@ export function ensureRollupSchema(database: Database): void {
 			`);
 				database.run(`
 				INSERT OR IGNORE INTO session_dirty (session_file)
-				SELECT DISTINCT session_file FROM messages UNION SELECT DISTINCT session_file FROM tool_calls
+				SELECT DISTINCT session_file FROM messages
+				UNION SELECT DISTINCT session_file FROM tool_calls
+				UNION SELECT DISTINCT session_file FROM compactions
 			`);
 				database
 					.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
@@ -658,6 +686,9 @@ const AGGREGATE_COLUMNS = `
 	SUM(f.output_tokens) AS output_tokens,
 	SUM(f.cache_read_tokens) AS cache_read_tokens,
 	SUM(f.cache_write_tokens) AS cache_write_tokens,
+	SUM(f.reasoning_tokens) AS reasoning_tokens,
+	TOTAL(f.context_tokens_sum) / NULLIF(SUM(f.context_tokens_n), 0) AS avg_context_tokens,
+	MAX(f.max_context_tokens) AS max_context_tokens,
 	TOTAL(f.premium_requests) AS premium_requests,
 	SUM(f.aiu_nano) AS aiu_nano,
 	TOTAL(f.cost_total) AS cost_total,
@@ -677,6 +708,9 @@ interface AggregateRow {
 	output_tokens: number | null;
 	cache_read_tokens: number | null;
 	cache_write_tokens: number | null;
+	reasoning_tokens: number | null;
+	avg_context_tokens: number | null;
+	max_context_tokens: number | null;
 	premium_requests: number | null;
 	aiu_nano: number | null;
 	cost_total: number | null;
@@ -706,6 +740,10 @@ function toAggregatedStats(row: AggregateRow | undefined): AggregatedStats {
 		totalOutputTokens: row?.output_tokens ?? 0,
 		totalCacheReadTokens,
 		totalCacheWriteTokens: row?.cache_write_tokens ?? 0,
+		// SUM over all-NULL rows is NULL: no request reported reasoning/context tokens (unknown, not 0).
+		totalReasoningTokens: row?.reasoning_tokens ?? null,
+		avgContextTokens: row?.avg_context_tokens ?? null,
+		maxContextTokens: row?.max_context_tokens ?? null,
 		cacheRate:
 			totalInputTokens + totalCacheReadTokens > 0
 				? totalCacheReadTokens / (totalInputTokens + totalCacheReadTokens)
@@ -918,6 +956,9 @@ export function getStatsByProvider(cutoff: number | null = null): ProviderAggreg
 		output_tokens: number;
 		cache_read_tokens: number;
 		cache_write_tokens: number;
+		reasoning_tokens: number | null;
+		avg_context_tokens: number | null;
+		max_context_tokens: number | null;
 		cost_total: number;
 		unpriced: number;
 		premium_requests: number;
@@ -928,6 +969,9 @@ export function getStatsByProvider(cutoff: number | null = null): ProviderAggreg
 		`f.provider AS provider, SUM(f.requests) AS requests, SUM(f.failed) AS failed,
 		 COUNT(DISTINCT f.model) AS models, SUM(f.input_tokens) AS input_tokens, SUM(f.output_tokens) AS output_tokens,
 		 SUM(f.cache_read_tokens) AS cache_read_tokens, SUM(f.cache_write_tokens) AS cache_write_tokens,
+		 SUM(f.reasoning_tokens) AS reasoning_tokens,
+		 TOTAL(f.context_tokens_sum) / NULLIF(SUM(f.context_tokens_n), 0) AS avg_context_tokens,
+		 MAX(f.max_context_tokens) AS max_context_tokens,
 		 TOTAL(f.cost_total) AS cost_total, SUM(f.unpriced) AS unpriced, TOTAL(f.premium_requests) AS premium_requests,
 		 SUM(f.aiu_nano) AS aiu_nano,
 		 TOTAL(f.tps_sum) / NULLIF(SUM(f.tps_n), 0) AS avg_tps`,
@@ -943,6 +987,9 @@ export function getStatsByProvider(cutoff: number | null = null): ProviderAggreg
 			totalCacheReadTokens: row.cache_read_tokens,
 			totalCacheWriteTokens: row.cache_write_tokens,
 			totalTokens: row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens,
+			totalReasoningTokens: row.reasoning_tokens,
+			avgContextTokens: row.avg_context_tokens,
+			maxContextTokens: row.max_context_tokens,
 			totalCost: row.cost_total,
 			unpricedRequests: row.unpriced,
 			totalPremiumRequests: row.premium_requests,
@@ -1056,6 +1103,12 @@ export interface SessionRollupRow {
 	/** Comma-joined DISTINCT models. */
 	models: string | null;
 	toolCalls: number;
+	/** Peak provider-reported occupied context tokens across turns in this session, or null when unreported. */
+	maxContextTokens: number | null;
+	/** Sum of provider-reported reasoning tokens across turns in this session, or null when unreported. */
+	totalReasoningTokens: number | null;
+	/** Count of recorded compactions in this session. */
+	compactions: number;
 }
 
 /**
@@ -1083,7 +1136,8 @@ export function getSessionRollups(): SessionRollupRow[] {
 		.query(
 			`SELECT session_file AS sessionFile, requests, started_at AS startedAt, ended_at AS endedAt,
 			 total_tokens AS totalTokens, cost_total AS costTotal, unpriced AS unpricedRequests, models,
-			 tool_calls AS toolCalls
+			 tool_calls AS toolCalls, max_context_tokens AS maxContextTokens,
+			 reasoning_tokens AS totalReasoningTokens, compactions
 			 FROM (${parts.join(" UNION ALL ")})`,
 		)
 		.all() as SessionRollupRow[];

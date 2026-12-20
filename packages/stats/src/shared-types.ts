@@ -25,6 +25,12 @@ export interface AggregatedStats {
 	totalCacheReadTokens: number;
 	/** Total cache write tokens */
 	totalCacheWriteTokens: number;
+	/** Sum of provider-reported reasoning/thinking tokens (subset of output); null when none reported. */
+	totalReasoningTokens: number | null;
+	/** Average provider-reported occupied context tokens across turns that reported it; null when none reported. */
+	avgContextTokens: number | null;
+	/** Peak provider-reported occupied context tokens across turns that reported it; null when none reported. */
+	maxContextTokens: number | null;
 	/** Percentage of prompt input tokens served from cache (0-1). */
 	cacheRate: number;
 	/**
@@ -899,6 +905,12 @@ export interface ProviderAggregate {
 	totalCacheWriteTokens: number;
 	/** Uncached input + cache reads + cache writes + output. */
 	totalTokens: number;
+	/** Sum of provider-reported reasoning/thinking tokens (subset of output); null when none reported. */
+	totalReasoningTokens: number | null;
+	/** Average provider-reported occupied context tokens across turns that reported it; null when none reported. */
+	avgContextTokens: number | null;
+	/** Peak provider-reported occupied context tokens across turns that reported it; null when none reported. */
+	maxContextTokens: number | null;
 	totalCost: number;
 	/** Requests excluded because no public-equivalent subscription price exists. */
 	unpricedRequests: number;
