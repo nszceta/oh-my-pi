@@ -48,6 +48,7 @@ import type { ToolSession } from "../sdk";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import {
+	ARTIFACT_DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type TruncationResult,
@@ -101,7 +102,12 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
-import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
+import {
+	resolveArtifactSpillThreshold,
+	resolveInlineByteCapBudget,
+	resolveOutputMaxColumns,
+	type TruncationMetaInput,
+} from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
@@ -123,10 +129,14 @@ import {
 	buildInMemoryMultiRangeResult,
 	buildInMemorySelectorResult,
 	buildInMemoryTextResult,
+	canPersistSelectedRangeArtifact,
 	contiguousLineNumbers,
 	countTextLines,
+	EXPLICIT_RANGE_MAX_BYTES,
+	EXPLICIT_RANGE_MAX_LINES,
+	formatExplicitRangePaginationNotice,
 	formatLineEntriesWithMode,
-	formatReadHashlineHeader,
+	formatLineRangeSelector,
 	formatSummaryElisionFooter,
 	formatTextWithMode,
 	type HashlineHeaderContext,
@@ -135,6 +145,7 @@ import {
 	lineNumbersFromSpans,
 	markRawSuffixResolution,
 	markMarkdownContentType,
+	persistSelectedRangeArtifact,
 	prependHashlineHeader,
 	prependSuffixResolutionNotice,
 	RANGE_LEADING_CONTEXT_LINES,
@@ -480,10 +491,12 @@ function collectLineWindowFromBuffer(
 	maxBytes: number,
 	selectedLineLimit: number,
 	displayColumns: number,
+	allowFirstLineUpTo?: number,
 ): ReadLineWindow {
 	const { bytes, rawSegments, endsWithNewline } = file;
 	// A trailing LF closes the last addressable line.
 	const totalFileLines = endsWithNewline && rawSegments.length > 1 ? rawSegments.length - 1 : rawSegments.length;
+	const firstLineMaxBytes = allowFirstLineUpTo !== undefined ? Math.max(maxBytes, allowFirstLineUpTo) : maxBytes;
 	const window: ReadLineWindow = {
 		lines: [],
 		totalFileLines,
@@ -519,8 +532,11 @@ function collectLineWindowFromBuffer(
 		// Preview covers the first selected line only, capped at the byte budget:
 		// the oversized-first-line branch renders it when no full line fits.
 		if (window.lines.length === 0 && window.firstLinePreview === undefined && lineByteLength > 0) {
-			const previewEnd = Math.min(lineEnd, lineStart + maxBytes);
-			const { text, bytes: previewBytes } = truncateHeadBytes(bytes.subarray(lineStart, previewEnd), maxBytes);
+			const previewEnd = Math.min(lineEnd, lineStart + firstLineMaxBytes);
+			const { text, bytes: previewBytes } = truncateHeadBytes(
+				bytes.subarray(lineStart, previewEnd),
+				firstLineMaxBytes,
+			);
 			window.firstLinePreview = { text, bytes: previewBytes };
 		}
 
@@ -533,7 +549,7 @@ function collectLineWindowFromBuffer(
 				const lineCost = lineBudgetBytes(lineText, lineByteLength, displayColumns);
 				// A first line is collected when its cut display or its source fits; if only its source
 				// fits (stray bytes widen on decode), the page ends after it.
-				if (window.lines.length === 0 && Math.min(lineCost, lineByteLength) > maxBytes) {
+				if (window.lines.length === 0 && Math.min(lineCost, lineByteLength) > firstLineMaxBytes) {
 					window.stoppedByByteLimit = true;
 					window.byteLimitLine = { index, byteLength: lineByteLength };
 					doneCollecting = true;
@@ -564,6 +580,99 @@ function collectLineWindowFromBuffer(
 	return window;
 }
 
+/** Measure display byte cost of buffered lines `[startLine, endLine)`, stopping early once past `stopAfterBytes`. */
+function measureBufferedRangeDisplayBytes(
+	file: BufferedFileText,
+	startLine: number,
+	endLine: number,
+	displayColumns: number,
+	stopAfterBytes?: number,
+): number {
+	const { bytes, rawSegments } = file;
+	let lineStart = 0;
+	for (let index = 0; index < startLine; index++) {
+		const newlineAt = bytes.indexOf(LF_BYTE, lineStart);
+		if (newlineAt === -1) return 0;
+		lineStart = newlineAt + 1;
+	}
+	let totalBytes = 0;
+	for (let index = startLine; index < endLine; index++) {
+		const newlineAt = bytes.indexOf(LF_BYTE, lineStart);
+		const lineEnd = newlineAt === -1 ? bytes.length : newlineAt;
+		const lineByteLength = lineEnd - lineStart;
+		const lineCost = lineBudgetBytes(rawSegments[index] ?? "", lineByteLength, displayColumns);
+		totalBytes += (index > startLine ? 1 : 0) + lineCost;
+		if (stopAfterBytes !== undefined && totalBytes > stopAfterBytes) return totalBytes;
+		if (newlineAt === -1) break;
+		lineStart = lineEnd + 1;
+	}
+	return totalBytes;
+}
+
+/** Build the complete uncut selected output for a buffered single-range read to persist as an artifact. */
+function buildBufferedSingleRangeArtifactText(
+	file: BufferedFileText,
+	requestedStart: number,
+	requestedEnd: number,
+	totalFileLines: number,
+	expandStart: boolean,
+	expandEnd: boolean,
+	rawSelector: boolean,
+	shouldAddHashLines: boolean,
+	shouldAddLineNumbers: boolean,
+	hashContext: HashlineHeaderContext | undefined,
+): string {
+	if (rawSelector) {
+		const lines = file.rawSegments.slice(requestedStart, requestedEnd);
+		let body = lines.join("\n");
+		if (lines.length > 0 && (requestedEnd < totalFileLines || file.endsWithNewline)) {
+			body += "\n";
+		}
+		return body;
+	}
+	const artifactStart = expandStart ? Math.max(0, requestedStart - RANGE_LEADING_CONTEXT_LINES) : requestedStart;
+	const artifactEnd = expandEnd ? Math.min(totalFileLines, requestedEnd + RANGE_TRAILING_CONTEXT_LINES) : requestedEnd;
+	const body = file.addressableLines.slice(artifactStart, artifactEnd).join("\n");
+	const formatted = formatTextWithMode(body, artifactStart + 1, shouldAddHashLines, shouldAddLineNumbers);
+	return prependHashlineHeader(formatted, hashContext);
+}
+
+/** Stream a single range of an unbuffered (>4 MiB) file up to `ARTIFACT_DEFAULT_MAX_BYTES` for artifact persistence. */
+async function readStreamedRangeForArtifact(
+	filePath: string,
+	startLine: number,
+	endLine: number | undefined,
+	rawSelector: boolean,
+	shouldAddHashLines: boolean,
+	shouldAddLineNumbers: boolean,
+	hashContext: HashlineHeaderContext | undefined,
+	signal?: AbortSignal,
+	seek?: StreamFileLinesOptions["seek"],
+): Promise<string> {
+	const maxLines = endLine !== undefined ? Math.max(0, endLine - startLine) : Number.MAX_SAFE_INTEGER;
+	if (maxLines === 0) return "";
+	const window = await streamLinesFromFile(
+		filePath,
+		startLine,
+		maxLines,
+		ARTIFACT_DEFAULT_MAX_BYTES,
+		maxLines,
+		signal,
+		{ stopScanAfterCollect: true, seek, displayColumns: 0 },
+	);
+	let body = window.lines.join("\n");
+	if (
+		rawSelector &&
+		window.lines.length > 0 &&
+		(!window.reachedEof || startLine + window.lines.length < window.totalFileLines || window.hasTrailingNewline)
+	) {
+		body += "\n";
+	}
+	if (rawSelector) return body;
+	const formatted = formatTextWithMode(body, startLine + 1, shouldAddHashLines, shouldAddLineNumbers);
+	return prependHashlineHeader(formatted, hashContext);
+}
+
 /** What a seek offset was measured against; a file that no longer matches is rescanned from byte zero. */
 interface SeekFileIdentity {
 	ino: number;
@@ -591,6 +700,8 @@ interface StreamFileLinesOptions {
 	seek?: { line: number; byte: number; identity: SeekFileIdentity };
 	/** Column cap the window is displayed under; lines are charged their capped width. 0 charges source bytes. */
 	displayColumns?: number;
+	/** Allow the first line on a page up to this hard byte cap when `maxBytes` is a softer pagination budget. */
+	allowFirstLineUpTo?: number;
 }
 
 async function streamLinesFromFile(
@@ -602,7 +713,8 @@ async function streamLinesFromFile(
 	signal?: AbortSignal,
 	options: StreamFileLinesOptions = {},
 ): Promise<ReadLineWindow> {
-	const { stopScanAfterCollect = false, seek, displayColumns = 0 } = options;
+	const { stopScanAfterCollect = false, seek, displayColumns = 0, allowFirstLineUpTo } = options;
+	const firstLineMaxBytes = allowFirstLineUpTo !== undefined ? Math.max(maxBytes, allowFirstLineUpTo) : maxBytes;
 	const bufferChunk = Buffer.allocUnsafe(READ_CHUNK_SIZE);
 	const collectedLines: string[] = [];
 	let lineIndex = seek?.line ?? 0;
@@ -638,7 +750,8 @@ async function streamLinesFromFile(
 		discardLineChunks = !captureLine;
 		if (captureLine) {
 			const separatorBytes = collectedLines.length > 0 ? 1 : 0;
-			lineCaptureLimit = maxBytes - collectedBytes - separatorBytes;
+			lineCaptureLimit =
+				collectedLines.length === 0 ? firstLineMaxBytes : maxBytes - collectedBytes - separatorBytes;
 			if (lineCaptureLimit <= 0) {
 				discardLineChunks = true;
 			} else if (displayColumns > 0) {
@@ -661,8 +774,8 @@ async function streamLinesFromFile(
 
 	const maybeCapturePreview = (segment: Uint8Array) => {
 		if (doneCollecting || lineIndex < startLine || collectedLines.length !== 0) return;
-		if (firstLinePreviewBytes >= maxBytes || segment.length === 0) return;
-		const remaining = maxBytes - firstLinePreviewBytes;
+		if (firstLinePreviewBytes >= firstLineMaxBytes || segment.length === 0) return;
+		const remaining = firstLineMaxBytes - firstLinePreviewBytes;
 		const slice = segment.length > remaining ? segment.subarray(0, remaining) : segment;
 		if (slice.length === 0) return;
 		firstLinePreviewChunks.push(Buffer.from(slice));
@@ -702,7 +815,7 @@ async function streamLinesFromFile(
 					lineText === undefined
 						? currentLineLength
 						: lineBudgetBytes(lineText, currentLineLength, displayColumns);
-				if (collectedLines.length === 0 && Math.min(lineCost, currentLineLength) > maxBytes) {
+				if (collectedLines.length === 0 && Math.min(lineCost, currentLineLength) > firstLineMaxBytes) {
 					stoppedByByteLimit = true;
 					byteLimitLine = { index: lineIndex, byteLength: currentLineLength };
 					doneCollecting = true;
@@ -820,7 +933,10 @@ async function streamLinesFromFile(
 
 	let firstLinePreview: { text: string; bytes: number } | undefined;
 	if (firstLinePreviewBytes > 0) {
-		const { text, bytes } = truncateHeadBytes(Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes), maxBytes);
+		const { text, bytes } = truncateHeadBytes(
+			Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes),
+			firstLineMaxBytes,
+		);
 		firstLinePreview = { text, bytes };
 	}
 
@@ -2179,11 +2295,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		spillTarget: string | undefined,
 		allowBridge = true,
 		immutable = false,
+		explicitRangePath?: string,
+		toolContext?: AgentToolContext,
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
 		details?: ReadToolDetails;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
+		truncationInfo?: { result: TruncationResult; options: TruncationMetaInput };
+		pagedSource?: boolean;
 	}> {
 		const rawSelector = isRawSelector(parsed);
 
@@ -2202,6 +2322,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "file",
 					raw: rawSelector,
+					explicitRangePath,
+					toolContext,
 				});
 				noteSuffixResolution(bridgeResult.content, suffixResolution);
 				return { outputText: "", columnCut: undefined, bridgeResult };
@@ -2222,6 +2344,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
 		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
+		const displayColumns = rawSelector ? 0 : maxColumns;
 		const rangeBound = (range: LineRange, start = range.startLine) =>
 			range.endLine !== undefined ? `${start}-${range.endLine}` : `${start}-`;
 		// Spill reads skip the outer inline cap, so their ranges share the budget one range of the same length gets.
@@ -2239,101 +2362,344 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let spillBytes = 0;
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
-		for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
-			const range = ranges[rangeIndex];
-			const rangeStart = range.startLine - 1; // 0-indexed
-			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
-			const maxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
+		const useExplicitPagination = explicitRangePath !== undefined && !spillTarget;
+		const pageMaxBytes = Math.min(
+			EXPLICIT_RANGE_MAX_BYTES,
+			DEFAULT_MAX_BYTES,
+			resolveArtifactSpillThreshold(this.session.settings),
+		);
+		let explicitPaginated = false;
+		let explicitTruncatedBy: "lines" | "bytes" = "lines";
+		let explicitRemainingRanges: LineRange[] = [];
+		let explicitInBoundsSpans: Array<{ startLine: number; endLine: number }> = [];
+		let explicitTotalSelectedLines: number | undefined;
+		let explicitTotalSelectedBytes = 0;
+		let explicitPageLines = 0;
+		let explicitPageBytes = 0;
+		let totalFileLinesKnown: number | undefined;
 
-			// The file is already in memory for everything within the snapshot byte
-			// cap, so slice ranges out of it instead of re-streaming per range. Raw
-			// mode keeps CR bytes and spill reads charge full lines to the budget,
-			// so both collect byte-bounded windows instead.
-			let collectedLines: string[];
-			let totalFileLines: number;
-			let endsTerminated = false;
-			let prefixLines: Map<number, number> | undefined;
-			let stoppedInRange = false;
-			let oversizedLine: ReadLineWindow["byteLimitLine"];
-			const readBudget = spillTarget ? spillBudget : Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
-			const maxBytesForRead = readBudget - spillBytes;
-			if (fullLines && !spillTarget) {
-				totalFileLines = fullLines.length;
-				collectedLines = fullLines.slice(rangeStart, rangeStart + maxLines);
+		if (useExplicitPagination && buffered) {
+			const totalFileLines =
+				buffered.endsWithNewline && buffered.rawSegments.length > 1
+					? buffered.rawSegments.length - 1
+					: buffered.rawSegments.length;
+			totalFileLinesKnown = totalFileLines;
+			const inBounds: Array<{ startLine: number; endLine: number }> = [];
+			for (const range of ranges) {
+				if (range.startLine > totalFileLines) {
+					skippedRanges++;
+					notices.push(
+						`[Range ${rangeBound(range)} is beyond end of file (${totalFileLines} lines total); skipped]`,
+					);
+					continue;
+				}
+				const effectiveEnd = Math.min(range.endLine ?? totalFileLines, totalFileLines);
+				inBounds.push({ startLine: range.startLine, endLine: effectiveEnd });
+			}
+			let totalSelected = 0;
+			let totalDisplayBytes = 0;
+			for (const span of inBounds) {
+				const count = span.endLine - span.startLine + 1;
+				const spanBytes = measureBufferedRangeDisplayBytes(
+					buffered,
+					span.startLine - 1,
+					span.endLine,
+					displayColumns,
+				);
+				totalDisplayBytes += (totalSelected > 0 ? 1 : 0) + spanBytes;
+				totalSelected += count;
+			}
+			if (totalSelected > 1 && (totalSelected > EXPLICIT_RANGE_MAX_LINES || totalDisplayBytes > pageMaxBytes)) {
+				explicitPaginated = true;
+				explicitInBoundsSpans = inBounds;
+				explicitTotalSelectedLines = totalSelected;
+				explicitTotalSelectedBytes = totalDisplayBytes;
+				for (let i = 0; i < inBounds.length; i++) {
+					const span = inBounds[i];
+					const spanCount = span.endLine - span.startLine + 1;
+					const remainingLines = EXPLICIT_RANGE_MAX_LINES - explicitPageLines;
+					const sep = explicitPageLines > 0 ? 1 : 0;
+					const remainingBytes = pageMaxBytes - explicitPageBytes - sep;
+					if (remainingLines <= 0) {
+						explicitTruncatedBy = "lines";
+						explicitRemainingRanges = inBounds.slice(i);
+						break;
+					}
+					if (explicitPageLines > 0 && remainingBytes <= 0) {
+						explicitTruncatedBy = "bytes";
+						explicitRemainingRanges = inBounds.slice(i);
+						break;
+					}
+					const window = collectLineWindowFromBuffer(
+						buffered,
+						span.startLine - 1,
+						Math.min(spanCount, remainingLines),
+						explicitPageLines === 0 ? pageMaxBytes : remainingBytes,
+						spanCount,
+						displayColumns,
+						explicitPageLines === 0 ? DEFAULT_MAX_BYTES : undefined,
+					);
+					const collectedLines = window.lines;
+					const displayLines =
+						!rawSelector && maxColumns > 0
+							? cutDisplayLines(cuts, maxColumns, collectedLines, span.startLine, window.prefixLines)
+							: collectedLines;
+					if (displayLines.length > 0) {
+						const endLine = span.startLine + displayLines.length - 1;
+						visibleSpans.push({ startLine: span.startLine, endLine });
+						for (let j = 0; j < displayLines.length; j++) {
+							displayLineByNumber.set(span.startLine + j, displayLines[j] ?? "");
+						}
+						if (!fullLines || rawSelector) {
+							const endsTerminated = endLine < totalFileLines || buffered.endsWithNewline;
+							const blockText = displayLines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
+							blocks.push(
+								formatTextWithMode(blockText, span.startLine, shouldAddHashLines, shouldAddLineNumbers),
+							);
+						}
+						explicitPageBytes += (explicitPageLines > 0 ? 1 : 0) + window.collectedBytes;
+						explicitPageLines += displayLines.length;
+					}
+					if (displayLines.length < spanCount) {
+						explicitTruncatedBy = window.stoppedByByteLimit ? "bytes" : "lines";
+						if (explicitPageLines === 0 && displayLines.length === 0 && window.byteLimitLine) {
+							const lineNumber = window.byteLimitLine.index + 1;
+							notices.push(
+								`[Line ${lineNumber} is ${formatBytes(window.byteLimitLine.byteLength)}, exceeds the ${formatBytes(
+									DEFAULT_MAX_BYTES,
+								)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
+							);
+							const afterOversized =
+								span.startLine < span.endLine ? [{ startLine: span.startLine + 1, endLine: span.endLine }] : [];
+							explicitRemainingRanges = [...afterOversized, ...inBounds.slice(i + 1)];
+						} else {
+							explicitRemainingRanges = [
+								{ startLine: span.startLine + displayLines.length, endLine: span.endLine },
+								...inBounds.slice(i + 1),
+							];
+						}
+						break;
+					}
+				}
 			} else {
-				const displayColumns = rawSelector ? 0 : maxColumns;
-				const window = buffered
-					? collectLineWindowFromBuffer(buffered, rangeStart, maxLines, maxBytesForRead, maxLines, displayColumns)
-					: await streamLinesFromFile(absolutePath, rangeStart, maxLines, maxBytesForRead, maxLines, signal, {
-							stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
-							displayColumns,
-						});
-				totalFileLines = window.totalFileLines;
-				collectedLines = window.lines;
-				prefixLines = window.prefixLines;
-				// The read budget can end a range early (a line too large for it, or one whose cut display overflows it).
-				stoppedInRange =
-					window.stoppedByByteLimit &&
-					rangeStart + collectedLines.length < Math.min(rangeStart + maxLines, totalFileLines);
-				// A raw range keeps its last line's terminator: every line has one but an unterminated final line.
-				endsTerminated =
-					!window.reachedEof || rangeStart + collectedLines.length < totalFileLines || window.hasTrailingNewline;
-				if (spillTarget) spillBytes += window.collectedBytes;
-				// A line larger than the whole budget cannot be continued by line range.
-				const limitLine = window.byteLimitLine;
-				if (
-					spillTarget &&
-					!rawSelector &&
-					stoppedInRange &&
-					collectedLines.length === 0 &&
-					limitLine &&
-					limitLine.byteLength > readBudget
-				) {
-					oversizedLine = limitLine;
+				// Fits within inline budget: render every in-bounds range unchanged.
+				for (const span of inBounds) {
+					const spanCount = span.endLine - span.startLine + 1;
+					const collectedLines = rawSelector
+						? buffered.rawSegments.slice(span.startLine - 1, span.endLine)
+						: fullLines!.slice(span.startLine - 1, span.endLine);
+					const displayLines =
+						!rawSelector && maxColumns > 0
+							? cutDisplayLines(cuts, maxColumns, collectedLines, span.startLine, undefined)
+							: collectedLines;
+					if (displayLines.length > 0) {
+						visibleSpans.push({ startLine: span.startLine, endLine: span.endLine });
+						for (let j = 0; j < displayLines.length; j++) {
+							displayLineByNumber.set(span.startLine + j, displayLines[j] ?? "");
+						}
+						if (!fullLines || rawSelector) {
+							const endsTerminated = span.endLine < totalFileLines || buffered.endsWithNewline;
+							const blockText = displayLines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
+							blocks.push(
+								formatTextWithMode(blockText, span.startLine, shouldAddHashLines, shouldAddLineNumbers),
+							);
+						}
+					}
+					if (spanCount === 0) break;
 				}
 			}
-
-			const bound = rangeBound(range);
-			if (rangeStart >= totalFileLines) {
-				skippedRanges++;
-				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
-				continue;
-			}
-			let budgetSpent = false;
-			if (oversizedLine) {
-				const lineNumber = oversizedLine.index + 1;
-				notices.push(
-					`[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
-						readBudget,
-					)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
-				);
-			} else if (stoppedInRange) {
-				const nextLine = range.startLine + collectedLines.length;
-				// A spill read's ranges share the budget, so the continuation carries every later range too.
-				budgetSpent = spillTarget !== undefined;
-				const rest = [rangeBound(range, nextLine)];
-				if (budgetSpent) for (const later of ranges.slice(rangeIndex + 1)) rest.push(rangeBound(later));
-				notices.push(
-					`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`,
-				);
-			}
-
-			const displayLines =
-				!rawSelector && maxColumns > 0
-					? cutDisplayLines(cuts, maxColumns, collectedLines, range.startLine, prefixLines)
-					: collectedLines;
-			if (displayLines.length > 0) {
-				const endLine = range.startLine + displayLines.length - 1;
-				visibleSpans.push({ startLine: range.startLine, endLine });
-				for (let i = 0; i < displayLines.length; i++) {
-					displayLineByNumber.set(range.startLine + i, displayLines[i] ?? "");
+		} else if (useExplicitPagination && !buffered) {
+			for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+				const range = ranges[rangeIndex];
+				const rangeStart = range.startLine - 1;
+				const requestedLength =
+					range.endLine !== undefined ? range.endLine - range.startLine + 1 : Number.MAX_SAFE_INTEGER;
+				const remainingLines = EXPLICIT_RANGE_MAX_LINES - explicitPageLines;
+				const sep = explicitPageLines > 0 ? 1 : 0;
+				const remainingBytes = pageMaxBytes - explicitPageBytes - sep;
+				if (remainingLines <= 0 || (explicitPageLines > 0 && remainingBytes <= 0)) {
+					explicitPaginated = true;
+					explicitTruncatedBy = remainingLines <= 0 ? "lines" : "bytes";
+					explicitRemainingRanges = ranges.slice(rangeIndex);
+					break;
 				}
-				if (!fullLines || rawSelector) {
+				const maxLines = Math.min(requestedLength, remainingLines);
+				const probeSelectedLimit =
+					range.endLine !== undefined ? Math.min(requestedLength, remainingLines + 1) : remainingLines + 1;
+				const window = await streamLinesFromFile(
+					absolutePath,
+					rangeStart,
+					maxLines,
+					explicitPageLines === 0 ? pageMaxBytes : remainingBytes,
+					probeSelectedLimit,
+					signal,
+					{
+						stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
+						displayColumns,
+						allowFirstLineUpTo: explicitPageLines === 0 ? DEFAULT_MAX_BYTES : undefined,
+					},
+				);
+				if (window.reachedEof) totalFileLinesKnown = window.totalFileLines;
+				if (rangeStart >= window.totalFileLines) {
+					skippedRanges++;
+					notices.push(
+						`[Range ${rangeBound(range)} is beyond end of file (${window.totalFileLines} lines total); skipped]`,
+					);
+					continue;
+				}
+				const collectedLines = window.lines;
+				const displayLines =
+					!rawSelector && maxColumns > 0
+						? cutDisplayLines(cuts, maxColumns, collectedLines, range.startLine, window.prefixLines)
+						: collectedLines;
+				if (displayLines.length > 0) {
+					const endLine = range.startLine + displayLines.length - 1;
+					visibleSpans.push({ startLine: range.startLine, endLine });
+					for (let i = 0; i < displayLines.length; i++) {
+						displayLineByNumber.set(range.startLine + i, displayLines[i] ?? "");
+					}
+					const endsTerminated =
+						!window.reachedEof ||
+						rangeStart + collectedLines.length < window.totalFileLines ||
+						window.hasTrailingNewline;
 					const blockText = displayLines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
 					blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddHashLines, shouldAddLineNumbers));
+					explicitPageBytes += (explicitPageLines > 0 ? 1 : 0) + window.collectedBytes;
+					explicitPageLines += displayLines.length;
+				}
+				const exhaustedRange =
+					collectedLines.length >= requestedLength ||
+					(window.reachedEof && rangeStart + collectedLines.length >= window.totalFileLines);
+				if (!exhaustedRange) {
+					explicitPaginated = true;
+					explicitTruncatedBy = window.stoppedByByteLimit ? "bytes" : "lines";
+					if (explicitPageLines === 0 && collectedLines.length === 0 && window.byteLimitLine) {
+						const lineNumber = window.byteLimitLine.index + 1;
+						notices.push(
+							`[Line ${lineNumber} is ${formatBytes(window.byteLimitLine.byteLength)}, exceeds the ${formatBytes(
+								DEFAULT_MAX_BYTES,
+							)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
+						);
+						const afterOversized =
+							range.endLine === undefined || range.startLine < range.endLine
+								? [{ startLine: range.startLine + 1, endLine: range.endLine }]
+								: [];
+						explicitRemainingRanges = [...afterOversized, ...ranges.slice(rangeIndex + 1)];
+					} else {
+						explicitRemainingRanges = [
+							{ startLine: range.startLine + collectedLines.length, endLine: range.endLine },
+							...ranges.slice(rangeIndex + 1),
+						];
+					}
+					break;
 				}
 			}
-			if (budgetSpent) break;
+		} else {
+			for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+				const range = ranges[rangeIndex];
+				const rangeStart = range.startLine - 1; // 0-indexed
+				const requestedLength =
+					range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
+				const maxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
+
+				// The file is already in memory for everything within the snapshot byte
+				// cap, so slice ranges out of it instead of re-streaming per range. Raw
+				// mode keeps CR bytes and spill reads charge full lines to the budget,
+				// so both collect byte-bounded windows instead.
+				let collectedLines: string[];
+				let totalFileLines: number;
+				let endsTerminated = false;
+				let prefixLines: Map<number, number> | undefined;
+				let stoppedInRange = false;
+				let oversizedLine: ReadLineWindow["byteLimitLine"];
+				const readBudget = spillTarget ? spillBudget : Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
+				const maxBytesForRead = readBudget - spillBytes;
+				if (fullLines && !spillTarget) {
+					totalFileLines = fullLines.length;
+					collectedLines = fullLines.slice(rangeStart, rangeStart + maxLines);
+				} else {
+					const window = buffered
+						? collectLineWindowFromBuffer(
+								buffered,
+								rangeStart,
+								maxLines,
+								maxBytesForRead,
+								maxLines,
+								displayColumns,
+							)
+						: await streamLinesFromFile(absolutePath, rangeStart, maxLines, maxBytesForRead, maxLines, signal, {
+								stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
+								displayColumns,
+							});
+					totalFileLines = window.totalFileLines;
+					collectedLines = window.lines;
+					prefixLines = window.prefixLines;
+					// The read budget can end a range early (a line too large for it, or one whose cut display overflows it).
+					stoppedInRange =
+						window.stoppedByByteLimit &&
+						rangeStart + collectedLines.length < Math.min(rangeStart + maxLines, totalFileLines);
+					// A raw range keeps its last line's terminator: every line has one but an unterminated final line.
+					endsTerminated =
+						!window.reachedEof ||
+						rangeStart + collectedLines.length < totalFileLines ||
+						window.hasTrailingNewline;
+					if (spillTarget) spillBytes += window.collectedBytes;
+					// A line larger than the whole budget cannot be continued by line range.
+					const limitLine = window.byteLimitLine;
+					if (
+						spillTarget &&
+						!rawSelector &&
+						stoppedInRange &&
+						collectedLines.length === 0 &&
+						limitLine &&
+						limitLine.byteLength > readBudget
+					) {
+						oversizedLine = limitLine;
+					}
+				}
+
+				const bound = rangeBound(range);
+				if (rangeStart >= totalFileLines) {
+					skippedRanges++;
+					notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
+					continue;
+				}
+				let budgetSpent = false;
+				if (oversizedLine) {
+					const lineNumber = oversizedLine.index + 1;
+					notices.push(
+						`[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
+							readBudget,
+						)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
+					);
+				} else if (stoppedInRange) {
+					const nextLine = range.startLine + collectedLines.length;
+					// A spill read's ranges share the budget, so the continuation carries every later range too.
+					budgetSpent = spillTarget !== undefined;
+					const rest = [rangeBound(range, nextLine)];
+					if (budgetSpent) for (const later of ranges.slice(rangeIndex + 1)) rest.push(rangeBound(later));
+					notices.push(
+						`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`,
+					);
+				}
+
+				const displayLines =
+					!rawSelector && maxColumns > 0
+						? cutDisplayLines(cuts, maxColumns, collectedLines, range.startLine, prefixLines)
+						: collectedLines;
+				if (displayLines.length > 0) {
+					const endLine = range.startLine + displayLines.length - 1;
+					visibleSpans.push({ startLine: range.startLine, endLine });
+					for (let i = 0; i < displayLines.length; i++) {
+						displayLineByNumber.set(range.startLine + i, displayLines[i] ?? "");
+					}
+					if (!fullLines || rawSelector) {
+						const blockText = displayLines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
+						blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddHashLines, shouldAddLineNumbers));
+					}
+				}
+				if (budgetSpent) break;
+			}
 		}
 
 		let outputText: string;
@@ -2359,13 +2725,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// Raw blocks carry their own terminators, so they concatenate to the selected bytes.
 			outputText = blocks.join(rawSelector ? "" : "\n\n…\n\n");
 		}
+		let hashContext: HashlineHeaderContext | undefined;
 		if (shouldAddHashLines && outputText) {
 			const tag = buffered
 				? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
 				: getEditStore(this.session).recordSnapshotFile(absolutePath);
 			if (tag) {
 				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
-				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
+				hashContext = hashlineHeaderContext(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag);
+				outputText = prependHashlineHeader(outputText, hashContext);
 			}
 		} else if (rawSelector && !immutable && visibleSpans.length > 0) {
 			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
@@ -2379,6 +2747,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const details: ReadToolDetails = {
 			...(displayContent && { displayContent }),
+			...(totalFileLinesKnown !== undefined && { totalLines: totalFileLinesKnown }),
 			rowPrefixes,
 			raw: rawSelector || undefined,
 		};
@@ -2387,7 +2756,108 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const allRangesSkipped = skippedRanges === ranges.length;
 			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
 		}
-		return { outputText, columnCut: cuts.cut, details };
+		let truncationInfo: { result: TruncationResult; options: TruncationMetaInput } | undefined;
+		if (explicitPaginated && explicitRangePath !== undefined && explicitRemainingRanges.length > 0) {
+			let artifactId: string | undefined;
+			if (canPersistSelectedRangeArtifact(this.session, toolContext)) {
+				let fullSelected: string;
+				if (buffered) {
+					if (rawSelector) {
+						const parts: string[] = [];
+						for (const span of explicitInBoundsSpans) {
+							const segs = buffered.rawSegments.slice(span.startLine - 1, span.endLine);
+							const endsTerminated = span.endLine < (totalFileLinesKnown ?? 0) || buffered.endsWithNewline;
+							parts.push(segs.join("\n") + (endsTerminated ? "\n" : ""));
+						}
+						fullSelected = parts.join("");
+					} else {
+						const fullEntries = buildLineEntriesWithBlockContext(
+							buffered.addressableLines,
+							explicitInBoundsSpans,
+							{ path: absolutePath, text: buffered.normalizedText },
+							{ blockContext: rowPrefixes },
+						);
+						const formatted = formatLineEntriesWithMode(fullEntries, shouldAddHashLines, shouldAddLineNumbers);
+						fullSelected = prependHashlineHeader(formatted, hashContext);
+					}
+				} else {
+					const artifactParts: string[] = [];
+					let remainingArtifactBytes = ARTIFACT_DEFAULT_MAX_BYTES;
+					for (const range of ranges) {
+						if (remainingArtifactBytes <= 0) break;
+						const rStart = range.startLine - 1;
+						const rMaxLines =
+							range.endLine !== undefined ? range.endLine - range.startLine + 1 : Number.MAX_SAFE_INTEGER;
+						const w = await streamLinesFromFile(
+							absolutePath,
+							rStart,
+							rMaxLines,
+							remainingArtifactBytes,
+							rMaxLines,
+							signal,
+							{ stopScanAfterCollect: true, displayColumns: 0 },
+						);
+						if (w.lines.length === 0) continue;
+						remainingArtifactBytes -= w.collectedBytes;
+						const endsTerminated =
+							!w.reachedEof || rStart + w.lines.length < w.totalFileLines || w.hasTrailingNewline;
+						const text = w.lines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
+						artifactParts.push(
+							formatTextWithMode(text, range.startLine, shouldAddHashLines, shouldAddLineNumbers),
+						);
+					}
+					const joined = artifactParts.join(rawSelector ? "" : "\n\n…\n\n");
+					fullSelected = rawSelector ? joined : prependHashlineHeader(joined, hashContext);
+				}
+				artifactId = await persistSelectedRangeArtifact(this.session, fullSelected, toolContext);
+			}
+			const selectedRangeLabel = formatLineRangeSelector(
+				explicitInBoundsSpans.length > 0 ? explicitInBoundsSpans : ranges,
+				false,
+			);
+			const nextSelector = formatLineRangeSelector(explicitRemainingRanges, rawSelector);
+			const paginationNotice = formatExplicitRangePaginationNotice({
+				readPath: explicitRangePath,
+				shownSpans: visibleSpans,
+				totalSelectedLines: explicitTotalSelectedLines,
+				selectedRangeLabel,
+				nextSelector,
+				truncatedBy: explicitTruncatedBy,
+				maxBytes: pageMaxBytes,
+				artifactId,
+			});
+			outputText = outputText ? `${outputText}\n\n${paginationNotice}` : paginationNotice;
+			const pageTruncation: TruncationResult = {
+				content: outputText,
+				truncated: true,
+				truncatedBy: explicitTruncatedBy,
+				totalLines: explicitTotalSelectedLines ?? explicitPageLines,
+				totalBytes: explicitTotalSelectedBytes || explicitPageBytes,
+				outputLines: explicitPageLines,
+				outputBytes: explicitPageBytes,
+				lastLinePartial: false,
+				firstLineExceedsLimit: false,
+			};
+			details.truncation = toReadTruncationStats(pageTruncation);
+			truncationInfo = {
+				result: pageTruncation,
+				options: {
+					direction: "head",
+					startLine: visibleSpans[0]?.startLine ?? 1,
+					totalFileLines: totalFileLinesKnown,
+					nextOffset: explicitRemainingRanges[0]?.startLine,
+					maxBytes: explicitTruncatedBy === "bytes" ? pageMaxBytes : undefined,
+					artifactId,
+					noticeInlined: true,
+				},
+			};
+		}
+		return {
+			outputText,
+			columnCut: cuts.cut,
+			details,
+			...(truncationInfo && { truncationInfo, pagedSource: true }),
+		};
 	}
 
 	async execute(
@@ -3053,13 +3523,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let truncationInfo:
 			| {
 					result: TruncationResult;
-					options: {
-						direction: "head";
-						startLine?: number;
-						totalFileLines?: number;
-						nextOffset?: number | null;
-						maxBytes?: number;
-					};
+					options: TruncationMetaInput;
 			  }
 			| undefined;
 
@@ -3259,6 +3723,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			if (!content) {
 				const { sel, seekTo: tailSeekTo } = await resolveFileTailSelector(parsed, absolutePath, buffered);
+				const explicitRangePath =
+					!located && !programmatic && sel.kind === "lines" ? resolvedDisplayPath : undefined;
 				if (sel.kind === "lines" && sel.ranges.length > 1) {
 					const multiResult = await this.#readLocalFileMultiRange(
 						absolutePath,
@@ -3274,12 +3740,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						spillTarget,
 						!located, // located URLs read their backing file directly, as their handlers do
 						immutable,
+						explicitRangePath,
+						toolContext,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
 					cuts.cut = multiResult.columnCut;
+					if (multiResult.truncationInfo) truncationInfo = multiResult.truncationInfo;
+					if (multiResult.pagedSource) pagedSource = true;
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(sel);
@@ -3300,6 +3770,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								sourcePath: absolutePath,
 								entityLabel: "file",
 								raw: isRawSelector(sel),
+								explicitRangePath,
+								toolContext,
 							});
 							noteSuffixResolution(bridgeResult.content, suffixResolution);
 							return bridgeResult;
@@ -3320,10 +3792,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							? await frontmatterBodyStartLine(absolutePath)
 							: 0;
 					const requestedStart = offset ? Math.max(0, offset - 1) : defaultStart;
+					const requestedEnd1 = sel.kind === "lines" ? sel.ranges[0].endLine : undefined;
 					const expandStart = !rawSelector && offset !== undefined && offset > 1;
 					const expandEnd = !rawSelector && limit !== undefined;
 					let leadingContext = expandStart ? Math.min(requestedStart, RANGE_LEADING_CONTEXT_LINES) : 0;
-					const trailingContext = expandEnd ? RANGE_TRAILING_CONTEXT_LINES : 0;
+					let trailingContext = expandEnd ? RANGE_TRAILING_CONTEXT_LINES : 0;
 					let startLine = requestedStart - leadingContext;
 					let startLineDisplay = startLine + 1;
 
@@ -3368,6 +3841,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						lineCount: number,
 						maxBytes: number,
 						selectedLimit: number,
+						allowFirstLineUpTo?: number,
 					) =>
 						buffered
 							? collectLineWindowFromBuffer(
@@ -3377,6 +3851,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 									maxBytes,
 									selectedLimit,
 									displayColumns,
+									allowFirstLineUpTo,
 								)
 							: await streamLinesFromFile(
 									absolutePath,
@@ -3389,35 +3864,176 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 										stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
 										seek: tailSeekTo?.(firstLine),
 										displayColumns,
+										allowFirstLineUpTo,
 									},
 								);
 					let maxBytesForRead = budgetFor(startLine, maxLinesToCollect);
+					let explicitPaginated = false;
+					let explicitPageMaxBytes = Math.min(EXPLICIT_RANGE_MAX_BYTES, maxBytesForRead);
+					let explicitSelectedEnd: number | undefined;
+					let lineWindow: ReadLineWindow;
 
-					let lineWindow = await collectWindow(startLine, maxLinesToCollect, maxBytesForRead, selectedLineLimit);
+					if (explicitRangePath !== undefined && buffered) {
+						const bufferedTotalLines =
+							buffered.endsWithNewline && buffered.rawSegments.length > 1
+								? buffered.rawSegments.length - 1
+								: buffered.rawSegments.length;
+						const effectiveSelectedEnd =
+							limit !== undefined ? Math.min(requestedStart + limit, bufferedTotalLines) : bufferedTotalLines;
+						const selectedCount = Math.max(0, effectiveSelectedEnd - requestedStart);
+						if (selectedCount > 1) {
+							const pageSoftBytes = Math.min(
+								EXPLICIT_RANGE_MAX_BYTES,
+								budgetFor(requestedStart, Math.min(selectedCount, EXPLICIT_RANGE_MAX_LINES)),
+							);
+							const exceedsBudget =
+								selectedCount > EXPLICIT_RANGE_MAX_LINES ||
+								measureBufferedRangeDisplayBytes(
+									buffered,
+									requestedStart,
+									effectiveSelectedEnd,
+									displayColumns,
+									pageSoftBytes,
+								) > pageSoftBytes;
+							if (exceedsBudget) {
+								explicitPaginated = true;
+								explicitSelectedEnd = effectiveSelectedEnd;
+								explicitPageMaxBytes = pageSoftBytes;
+								trailingContext = 0;
+								maxLinesToCollect = leadingContext + EXPLICIT_RANGE_MAX_LINES;
+								selectedLineLimit = effectiveSelectedEnd - startLine;
+							}
+						}
+					}
 
-					// Leading context is optional padding. If the byte budget stopped
-					// before any requested line, retry from the requested start so an
-					// oversized context line cannot hide the page that was asked for.
-					// When the context itself fit (a cut wide line can), keep it unless
-					// the retry shows the requested line: a requested line too large
-					// alone keeps its "could not fit after preceding context" notice.
-					if (leadingContext > 0 && lineWindow.stoppedByByteLimit && lineWindow.lines.length <= leadingContext) {
-						const retryLinesToCollect = Math.min(effectiveLimit + trailingContext, DEFAULT_MAX_LINES);
-						const retryBytes = budgetFor(requestedStart, retryLinesToCollect);
-						const retryWindow = await collectWindow(
-							requestedStart,
-							retryLinesToCollect,
-							retryBytes,
-							effectiveLimit + trailingContext,
+					if (explicitPaginated) {
+						lineWindow = await collectWindow(
+							startLine,
+							maxLinesToCollect,
+							explicitPageMaxBytes,
+							selectedLineLimit,
+							leadingContext === 0 ? maxBytesForRead : undefined,
 						);
-						if (lineWindow.lines.length < leadingContext || retryWindow.lines.length > 0) {
-							leadingContext = 0;
-							startLine = requestedStart;
-							startLineDisplay = startLine + 1;
-							maxLinesToCollect = retryLinesToCollect;
-							selectedLineLimit = effectiveLimit + trailingContext;
-							maxBytesForRead = retryBytes;
-							lineWindow = retryWindow;
+						if (
+							leadingContext > 0 &&
+							lineWindow.stoppedByByteLimit &&
+							lineWindow.lines.length <= leadingContext
+						) {
+							const retryLinesToCollect = EXPLICIT_RANGE_MAX_LINES;
+							const retrySelectedLimit = (explicitSelectedEnd ?? lineWindow.totalFileLines) - requestedStart;
+							const retryWindow = await collectWindow(
+								requestedStart,
+								retryLinesToCollect,
+								explicitPageMaxBytes,
+								retrySelectedLimit,
+								maxBytesForRead,
+							);
+							if (lineWindow.lines.length < leadingContext || retryWindow.lines.length > 0) {
+								leadingContext = 0;
+								startLine = requestedStart;
+								startLineDisplay = startLine + 1;
+								maxLinesToCollect = retryLinesToCollect;
+								selectedLineLimit = retrySelectedLimit;
+								lineWindow = retryWindow;
+							}
+						}
+						if (lineWindow.lines.length === 0 && lineWindow.stoppedByByteLimit) {
+							explicitPaginated = false;
+						}
+					} else if (explicitRangePath !== undefined && !buffered && (limit === undefined || limit > 1)) {
+						const pageSoftBytes = Math.min(EXPLICIT_RANGE_MAX_BYTES, maxBytesForRead);
+						const probeRequested =
+							limit !== undefined ? Math.min(limit, EXPLICIT_RANGE_MAX_LINES) : EXPLICIT_RANGE_MAX_LINES;
+						const probeTrailing = limit !== undefined && limit <= EXPLICIT_RANGE_MAX_LINES ? trailingContext : 0;
+						const probeCollect = leadingContext + probeRequested + probeTrailing;
+						const probeSelectedLimit =
+							limit !== undefined
+								? leadingContext + limit + trailingContext
+								: leadingContext + EXPLICIT_RANGE_MAX_LINES + 1;
+						lineWindow = await collectWindow(
+							startLine,
+							probeCollect,
+							pageSoftBytes,
+							probeSelectedLimit,
+							leadingContext === 0 ? maxBytesForRead : undefined,
+						);
+						if (
+							leadingContext > 0 &&
+							lineWindow.stoppedByByteLimit &&
+							lineWindow.lines.length <= leadingContext
+						) {
+							const retryCollect = probeRequested + probeTrailing;
+							const retrySelectedLimit =
+								limit !== undefined ? limit + trailingContext : EXPLICIT_RANGE_MAX_LINES + 1;
+							const retryWindow = await collectWindow(
+								requestedStart,
+								retryCollect,
+								pageSoftBytes,
+								retrySelectedLimit,
+								maxBytesForRead,
+							);
+							if (lineWindow.lines.length < leadingContext || retryWindow.lines.length > 0) {
+								leadingContext = 0;
+								startLine = requestedStart;
+								startLineDisplay = startLine + 1;
+								lineWindow = retryWindow;
+							}
+						}
+						const displayedEnd = startLine + lineWindow.lines.length;
+						const targetEnd =
+							limit !== undefined
+								? lineWindow.reachedEof
+									? Math.min(requestedStart + limit, lineWindow.totalFileLines)
+									: requestedStart + limit
+								: lineWindow.reachedEof
+									? lineWindow.totalFileLines
+									: undefined;
+						const hasMoreSelected =
+							lineWindow.lines.length > 0 &&
+							(targetEnd !== undefined
+								? displayedEnd < targetEnd
+								: !lineWindow.reachedEof || displayedEnd < lineWindow.totalFileLines);
+						if (hasMoreSelected) {
+							explicitPaginated = true;
+							explicitPageMaxBytes = pageSoftBytes;
+							explicitSelectedEnd = targetEnd;
+							trailingContext = 0;
+						} else if (lineWindow.stoppedByByteLimit && lineWindow.lines.length > 0) {
+							// Requested range fit within the explicit budget, but trailing context hit the soft cap:
+							// re-collect with the normal read budget so bounded trailing context is preserved.
+							lineWindow = await collectWindow(startLine, maxLinesToCollect, maxBytesForRead, selectedLineLimit);
+						}
+					} else {
+						lineWindow = await collectWindow(startLine, maxLinesToCollect, maxBytesForRead, selectedLineLimit);
+
+						// Leading context is optional padding. If the byte budget stopped
+						// before any requested line, retry from the requested start so an
+						// oversized context line cannot hide the page that was asked for.
+						// When the context itself fit (a cut wide line can), keep it unless
+						// the retry shows the requested line: a requested line too large
+						// alone keeps its "could not fit after preceding context" notice.
+						if (
+							leadingContext > 0 &&
+							lineWindow.stoppedByByteLimit &&
+							lineWindow.lines.length <= leadingContext
+						) {
+							const retryLinesToCollect = Math.min(effectiveLimit + trailingContext, DEFAULT_MAX_LINES);
+							const retryBytes = budgetFor(requestedStart, retryLinesToCollect);
+							const retryWindow = await collectWindow(
+								requestedStart,
+								retryLinesToCollect,
+								retryBytes,
+								effectiveLimit + trailingContext,
+							);
+							if (lineWindow.lines.length < leadingContext || retryWindow.lines.length > 0) {
+								leadingContext = 0;
+								startLine = requestedStart;
+								startLineDisplay = startLine + 1;
+								maxLinesToCollect = retryLinesToCollect;
+								selectedLineLimit = effectiveLimit + trailingContext;
+								maxBytesForRead = retryBytes;
+								lineWindow = retryWindow;
+							}
 						}
 					}
 
@@ -3635,6 +4251,106 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 									)} of ${formatBytes(firstLineBytes)}); file not scanned to EOF]`;
 							details = {};
 						}
+					} else if (explicitPaginated && explicitRangePath !== undefined) {
+						const shownRequestedStart = requestedStart + 1;
+						const shownRequestedEnd = startLine + displayLines.length;
+						const nextStart = shownRequestedEnd + 1;
+						const resolvedSelectedEnd = reachedEof
+							? (explicitSelectedEnd ?? totalFileLines)
+							: explicitSelectedEnd;
+						const totalSelectedCount =
+							resolvedSelectedEnd !== undefined ? Math.max(0, resolvedSelectedEnd - requestedStart) : undefined;
+						const nextRange =
+							resolvedSelectedEnd !== undefined
+								? `${nextStart}-${resolvedSelectedEnd}`
+								: requestedEnd1 !== undefined
+									? `${nextStart}-${requestedEnd1}`
+									: `${nextStart}-`;
+						const selectedRangeLabel =
+							resolvedSelectedEnd !== undefined
+								? `${shownRequestedStart}-${resolvedSelectedEnd}`
+								: requestedEnd1 !== undefined
+									? `${shownRequestedStart}-${requestedEnd1}`
+									: `${shownRequestedStart}-`;
+						const nextSelector = rawSelector ? `raw:${nextRange}` : nextRange;
+						const paginationTruncatedBy: "lines" | "bytes" = stoppedByByteLimit ? "bytes" : "lines";
+
+						let artifactId: string | undefined;
+						if (canPersistSelectedRangeArtifact(this.session, toolContext)) {
+							const fullSelected = buffered
+								? buildBufferedSingleRangeArtifactText(
+										buffered,
+										requestedStart,
+										resolvedSelectedEnd ?? totalFileLines,
+										totalFileLines,
+										expandStart,
+										expandEnd,
+										rawSelector,
+										shouldAddHashLines,
+										shouldAddLineNumbers,
+										hashContext,
+									)
+								: await readStreamedRangeForArtifact(
+										absolutePath,
+										expandStart ? Math.max(0, requestedStart - RANGE_LEADING_CONTEXT_LINES) : requestedStart,
+										resolvedSelectedEnd !== undefined
+											? expandEnd
+												? resolvedSelectedEnd + RANGE_TRAILING_CONTEXT_LINES
+												: resolvedSelectedEnd
+											: undefined,
+										rawSelector,
+										shouldAddHashLines,
+										shouldAddLineNumbers,
+										hashContext,
+										signal,
+										tailSeekTo?.(
+											expandStart
+												? Math.max(0, requestedStart - RANGE_LEADING_CONTEXT_LINES)
+												: requestedStart,
+										),
+									);
+							artifactId = await persistSelectedRangeArtifact(this.session, fullSelected, toolContext);
+						}
+
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
+						const paginationNotice = formatExplicitRangePaginationNotice({
+							readPath: explicitRangePath,
+							shownSpans: [{ startLine: shownRequestedStart, endLine: shownRequestedEnd }],
+							totalSelectedLines: totalSelectedCount,
+							selectedRangeLabel,
+							nextSelector,
+							truncatedBy: paginationTruncatedBy,
+							maxBytes: explicitPageMaxBytes,
+							artifactId,
+						});
+						outputText += `\n\n${paginationNotice}`;
+
+						const pageTruncation: TruncationResult = {
+							content: selectedContent,
+							truncated: true,
+							truncatedBy: paginationTruncatedBy,
+							totalLines: totalSelectedCount ?? totalFileLines - startLine,
+							totalBytes: selectedBytes,
+							outputLines: collectedLines.length,
+							outputBytes: collectedBytes,
+							lastLinePartial: false,
+							firstLineExceedsLimit: false,
+						};
+						details = { truncation: toReadTruncationStats(pageTruncation) };
+						sourcePath = absolutePath;
+						truncationInfo = {
+							result: pageTruncation,
+							options: {
+								direction: "head",
+								startLine: startLineDisplay,
+								totalFileLines: reachedEof ? totalFileLines : undefined,
+								nextOffset: nextStart,
+								maxBytes: paginationTruncatedBy === "bytes" ? explicitPageMaxBytes : undefined,
+								artifactId,
+								noticeInlined: true,
+							},
+						};
 					} else if (!reachedEof) {
 						const nextOffset = startLine + userLimitedLines + 1;
 						outputText =
@@ -3796,6 +4512,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// off-window block context ride on top. Skip the spill only while the final page
 					// still fits the inline cap, so block context can never bypass the bound.
 					pagedSource =
+						explicitPaginated ||
 						Buffer.byteLength(outputText, "utf-8") <= resolveInlineByteCapBudget(this.session.settings);
 				}
 			}

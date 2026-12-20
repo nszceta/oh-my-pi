@@ -118,4 +118,27 @@ describe("read range arguments", () => {
 	])("refuses untranslatable or conflicting call %j", async (args, example) => {
 		await expect(readText(args)).rejects.toThrow(`Put the line range in path instead: ${example}`);
 	});
+
+	it("paginates oversized offset/limit arguments and tail selectors consistently with inline ranges", async () => {
+		const bigLines = Array.from({ length: 300 }, (_, i) => `big-${String(i + 1).padStart(3, "0")}`);
+		await Bun.write(temp.join("big.txt"), `${bigLines.join("\n")}\n`);
+
+		const byLimit = await readText({ path: "big.txt", offset: 1, limit: 250 });
+		expect(byLimit).toContain("big-001");
+		expect(byLimit).toContain("big-120");
+		expect(byLimit).not.toContain("big-121");
+		expect(byLimit).toContain("Showing lines 1-120 of 250; next: read big.txt:121-250");
+
+		const byOffset = await readText({ path: "big.txt", offset: 51 });
+		expect(byOffset).toContain("big-051");
+		expect(byOffset).toContain("big-170");
+		expect(byOffset).not.toContain("big-171");
+		expect(byOffset).toContain("Showing lines 51-170 of 250 selected (51-300); next: read big.txt:171-300");
+
+		const byTail = await readText({ path: "big.txt", offset: -200, raw: true });
+		expect(byTail).toContain("big-101");
+		expect(byTail).toContain("big-220");
+		expect(byTail).not.toContain("big-221");
+		expect(byTail).toContain("Showing lines 101-220 of 200 selected (101-300); next: read big.txt:raw:221-300");
+	});
 });

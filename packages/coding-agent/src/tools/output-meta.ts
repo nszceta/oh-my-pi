@@ -61,6 +61,8 @@ export interface TruncationMetaInput {
 	maxBytes?: number;
 	/** Override the derived continuation line; `null` suppresses an unsafe continuation hint. */
 	nextOffset?: number | null;
+	/** True when the tool already inlined its own pagination/truncation notice into `content`. */
+	noticeInlined?: true;
 }
 
 export interface TruncationSummaryOptions {
@@ -177,6 +179,7 @@ export class OutputMetaBuilder {
 						? undefined
 						: (options.nextOffset ?? shownEnd + 1)
 					: undefined,
+			...(options.noticeInlined ? { noticeInlined: true } : {}),
 		};
 
 		return this;

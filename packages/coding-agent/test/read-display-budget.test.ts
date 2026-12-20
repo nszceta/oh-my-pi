@@ -89,11 +89,18 @@ describe("read charges column-cut lines their displayed width", () => {
 		});
 
 		it(`pages through the wide line of ${label}`, async () => {
-			const shown = rows(await read(createSession(dir), `${file()}:151-`));
+			const page1 = await read(createSession(dir), `${file()}:151-`);
+			const shown = rows(page1);
 			expect(shown.get(150)).toBe("r150");
 			expect(shown.get(151)).toBe(`${WIDE_LINE.slice(0, 768)}…`);
 			expect(shown.get(152)).toBe("r152");
-			expect(shown.has(300)).toBe(true);
+			expect(shown.get(270)).toBe("r270");
+			expect(shown.has(300)).toBe(false);
+			const nextMatch = /next: read ([^;\]]+)/.exec(page1);
+			expect(nextMatch).not.toBeNull();
+			const page2 = rows(await read(createSession(dir), nextMatch![1]!));
+			expect(page2.get(271)).toBe("r271");
+			expect(page2.has(300)).toBe(true);
 		});
 	}
 
@@ -153,12 +160,18 @@ describe("read charges column-cut lines their displayed width", () => {
 	});
 
 	it("says where the budget stopped a range of a streamed multi-range read", async () => {
-		// Line 1's 38.5 KB source fits the range's 50 KB budget but its cut display does not, so range 1-2 ends after it.
+		// Line 1's 38.5 KB source fits the 50 KB single-line cap but its cut display exceeds the inline budget,
+		// so the multi-range read emits line 1 and continues cleanly with the remaining ranges.
 		const file = path.join(dir, "stray-ranges.txt");
 		await Bun.write(file, strayBytes(`\ntwo\nthree\nfour\n${HUGE_LAST_LINE}\n`));
 		const text = await read(createSession(dir, 30_000), `${file}:1-2,4-4`);
-		expect([...rows(text).keys()]).toEqual([1, 4]);
-		expect(text).toContain("[Range 1-2 stopped before line 2 at the 50.0KB read budget. Use :2-2 to continue]");
+		expect([...rows(text).keys()]).toEqual([1]);
+		expect(text).toContain("next: read");
+		expect(text).toContain(":2-2,4-4");
+		const nextMatch = /next: read ([^;\]]+)/.exec(text);
+		expect(nextMatch).not.toBeNull();
+		const rest = await read(createSession(dir, 30_000), nextMatch![1]!);
+		expect([...rows(rest).keys()]).toEqual([2, 4]);
 	});
 
 	it("names the byte cap when the first cut line is larger than a raw read returns", async () => {

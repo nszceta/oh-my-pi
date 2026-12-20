@@ -156,4 +156,89 @@ describe("read tool multi-range selector", () => {
 
 		expect(await fs.readFile(filePath, "utf8")).toBe("first\nlast\n");
 	});
+
+	it("paginates oversized multi-range reads across range boundaries with retrievable artifacts", async () => {
+		const lines = Array.from({ length: 500 }, (_, i) => `row-${String(i + 1).padStart(3, "0")}`);
+		await Bun.write(path.join(tmpDir, "multi.txt"), `${lines.join("\n")}\n`);
+		const artifactsDir = path.join(tmpDir, ".artifacts");
+		let nextId = 0;
+		const session = fileToolSession(tmpDir, {
+			getArtifactsDir: () => artifactsDir,
+			localProtocolOptions: { getArtifactsDir: () => artifactsDir },
+			allocateOutputArtifact: async () => {
+				const id = String(nextId++);
+				const artifactPath = path.join(artifactsDir, "local", `${id}.log`);
+				await fs.mkdir(path.dirname(artifactPath), { recursive: true });
+				return { id, path: artifactPath };
+			},
+			settings: Settings.isolated({ "edit.mode": "hashline", "read.summarize.enabled": false }),
+		});
+		const tool = new ReadTool(session);
+
+		// Page 1 of 1-150,300-480 (331 selected lines): shows 1-120, continues with 121-150,300-480.
+		const p1 = textOutput(await tool.execute("m1", { path: "multi.txt:1-150,300-480" }));
+		expect(p1).toContain("1:row-001");
+		expect(p1).toContain("120:row-120");
+		expect(p1).not.toContain("121:row-121");
+		expect(p1).toContain("Showing lines 1-120 of 331 selected (1-150,300-480)");
+		expect(p1).toContain("next: read multi.txt:121-150,300-480");
+		const artifactUrl = /Read (local:\/\/\d+\.log) for full output/.exec(p1)?.[1];
+		expect(artifactUrl).toBeDefined();
+		const fullSaved = textOutput(await tool.execute("artifact", { path: `${artifactUrl}:raw:1-400` }));
+		expect(fullSaved).toContain("1:row-001");
+		expect(fullSaved).toContain("150:row-150");
+		expect(fullSaved).toContain("300:row-300");
+		expect(fullSaved).toContain("480:row-480");
+
+		// Page 2: shows 121-150 and 300-389, continues with 390-480.
+		const p2 = textOutput(await tool.execute("m2", { path: "multi.txt:121-150,300-480" }));
+		expect(p2).toContain("121:row-121");
+		expect(p2).toContain("150:row-150");
+		expect(p2).toContain("300:row-300");
+		expect(p2).toContain("389:row-389");
+		expect(p2).not.toContain("390:row-390");
+		expect(p2).toContain("Showing lines 121-150,300-389 of 211 selected (121-150,300-480)");
+		expect(p2).toContain("next: read multi.txt:390-480");
+
+		// Page 3 (final page): 390-480 fits within 120 lines and finishes cleanly.
+		const p3 = textOutput(await tool.execute("m3", { path: "multi.txt:390-480" }));
+		expect(p3).toContain("390:row-390");
+		expect(p3).toContain("480:row-480");
+		expect(p3).not.toContain("next: read");
+
+		// Raw multi-range pagination is lossless across every page.
+		const rawParts: string[] = [];
+		let rawTarget: string | undefined = "multi.txt:raw:1-150,300-480";
+		while (rawTarget) {
+			const out = textOutput(await tool.execute("raw-m", { path: rawTarget }));
+			rawParts.push(out.replace(/\n\n\[Showing lines [^\]]+\]$/, ""));
+			rawTarget = /; next: read ([^;\]]+)/.exec(out)?.[1];
+		}
+		const expectedRaw = `${lines.slice(0, 150).join("\n")}\n${lines.slice(299, 480).join("\n")}\n`;
+		expect(rawParts.join("")).toBe(expectedRaw);
+	});
+
+	it("omits out-of-bounds ranges from multi-range pagination hints and paginates ACP bridge multi-ranges", async () => {
+		const lines = Array.from({ length: 260 }, (_, i) => `row-${String(i + 1).padStart(3, "0")}`);
+		const source = `${lines.join("\n")}\n`;
+		await Bun.write(path.join(tmpDir, "oob.txt"), source);
+		const tool = new ReadTool(createSession(tmpDir));
+
+		const oob = textOutput(await tool.execute("oob", { path: "oob.txt:1-200,999-1000" }));
+		expect(oob).toContain("Range 999-1000 is beyond end of file (260 lines total); skipped");
+		expect(oob).toContain("next: read oob.txt:121-200");
+		expect(oob).not.toContain("999-1000; Read");
+
+		const bridge: ClientBridge = {
+			capabilities: { readTextFile: true },
+			readTextFile: async () => source,
+		};
+		const bridgeTool = new ReadTool(createSession(tmpDir, bridge));
+		const bridgePage = textOutput(await bridgeTool.execute("bridge-m", { path: "oob.txt:1-100,150-250" }));
+		expect(bridgePage).toContain("1:row-001");
+		expect(bridgePage).toContain("100:row-100");
+		expect(bridgePage).toContain("169:row-169");
+		expect(bridgePage).not.toContain("170:row-170");
+		expect(bridgePage).toContain("next: read oob.txt:170-250");
+	});
 });

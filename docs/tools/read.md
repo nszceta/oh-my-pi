@@ -127,8 +127,9 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
    - Summary output keeps selected declarations and replaces elided spans with `…` or merged brace-pair lines containing `{ … }`. When at least one span is elided, the text content ends with a footer like `[…NNln elided; re-read needed ranges, e.g. <path>:5-16,40-80]` using concrete ranges from the actual elisions.
    - When an elided block sits between matching brace lines, `renderSummary()` may merge them into one anchored line rather than emitting separate opener/closer lines.
 - Explicit selector or summarization miss: streamed text read.
-   - Default open-ended limit is `read.defaultLimit = 300`, clamped to `[1, DEFAULT_MAX_LINES]`.
-   - Single bounded non-raw text ranges add `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on constrained sides. Raw and multi-range reads are exact; directory listing selectors slice rendered entries without context.
+   - Default open-ended limit for bare reads is `read.defaultLimit = 300`, clamped to `[1, DEFAULT_MAX_LINES]`.
+   - Local text reads with an explicit line-range selector (inline ranges, offsets/limits, tails, multi-range lists, or raw ranges) that exceed `EXPLICIT_RANGE_MAX_LINES = 120` lines or `EXPLICIT_RANGE_MAX_BYTES = 6 KiB` return the bounded first page with a deterministic `[Showing lines ...; next: read <path>:<remaining>; Read local://<id>.log for full output]` notice while persisting the complete selected output to a session `local://` artifact. Small explicit ranges and raw ranges within budget remain exact and unchanged; bare whole-file reads, internal URLs (`local://`, etc.), projections, directories, `:conflicts`, and images are unaffected.
+   - Single bounded non-raw text ranges add `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on constrained sides (intermediate paginated pages keep leading context and defer trailing context until the final page). Raw and multi-range reads are exact; directory listing selectors slice rendered entries without context.
    - Non-raw output uses `resolveFileDisplayMode()`:
       - hashline numbered output when edit mode is hashline, read is not raw, source is mutable, and the edit tool exists
       - otherwise optional line numbers when `readLineNumbers === true`
