@@ -144,10 +144,39 @@ describe("SessionMaintenance antigravity-acp speculation skip", () => {
 		expect(maintenance.speculationState).toBe("armed");
 		expect(calls).toEqual([{ speculative: true }]);
 	});
+
+	it("marks automatic threshold handoff compaction as a synchronous liveTurnBoundary", async () => {
+		const calls: Array<{ autoTriggered?: boolean; liveTurnBoundary?: boolean; speculative?: boolean }> = [];
+		const generateHandoffDocument = vi.fn(
+			async (
+				_instructions?: string,
+				options?: { autoTriggered?: boolean; liveTurnBoundary?: boolean; speculative?: boolean },
+			) => {
+				calls.push({
+					autoTriggered: options?.autoTriggered,
+					liveTurnBoundary: options?.liveTurnBoundary,
+					speculative: options?.speculative,
+				});
+				return HANDOFF_TEXT;
+			},
+		);
+		const maintenance = createMaintenance(acpModel, generateHandoffDocument);
+
+		await maintenance.runAutoCompaction("threshold", false, {
+			phase: "mid_turn",
+			triggerContextTokens: THRESHOLD,
+		});
+
+		expect(calls).toEqual([{ autoTriggered: true, liveTurnBoundary: true, speculative: undefined }]);
+	});
 });
 
 describe("SessionHandoff antigravity-acp live session reuse", () => {
-	function createHandoff(activeModel: Model, sideStreamFn: StreamFn) {
+	function createHandoff(
+		activeModel: Model,
+		sideStreamFn: StreamFn,
+		options: { isStreaming?: boolean; canReuseLiveSession?: (model: Model, sessionId: string) => boolean } = {},
+	) {
 		const sessionManager = SessionManager.inMemory();
 		const sessionId = sessionManager.getSessionId();
 		const agent = new Agent({
@@ -156,6 +185,7 @@ describe("SessionHandoff antigravity-acp live session reuse", () => {
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [userMessage("seed"), assistantMessage(activeModel, "seed reply")],
+				...(options.isStreaming !== undefined ? { isStreaming: options.isStreaming } : {}),
 			},
 		});
 		const settings = Settings.isolated({
@@ -179,6 +209,7 @@ describe("SessionHandoff antigravity-acp live session reuse", () => {
 			releaseSideSession: sid => {
 				releasedSessionIds.push(sid);
 			},
+			...(options.canReuseLiveSession ? { canReuseLiveSession: options.canReuseLiveSession } : {}),
 		};
 		return { handoff: new SessionHandoff(host), sessionId, releasedSessionIds };
 	}
@@ -257,5 +288,70 @@ describe("SessionHandoff antigravity-acp live session reuse", () => {
 			expect(sid).toMatch(new RegExp(`^${sessionId}:side:`));
 		}
 		expect(releasedSessionIds).toEqual(capturedSessionIds as string[]);
+	});
+
+	it("reuses the live sessionId at a synchronous turn boundary even while agent.state.isStreaming is true", async () => {
+		const capturedSessionIds: Array<string | undefined> = [];
+		const canReuse = vi.fn(() => true);
+		const { handoff, sessionId, releasedSessionIds } = createHandoff(acpModel, okStream(capturedSessionIds), {
+			isStreaming: true,
+			canReuseLiveSession: canReuse,
+		});
+
+		const doc = await handoff.generateDocument(undefined, {
+			model: acpModel,
+			autoTriggered: true,
+			liveTurnBoundary: true,
+			signal: new AbortController().signal,
+		});
+
+		expect(doc).toBe(HANDOFF_TEXT);
+		expect(capturedSessionIds).toEqual([sessionId]);
+		expect(releasedSessionIds).toEqual([]);
+		expect(canReuse).toHaveBeenCalledWith(acpModel, sessionId);
+	});
+
+	it("isolates onto :side: while streaming without liveTurnBoundary, when host cannot reuse, or when speculative", async () => {
+		const capturedSessionIds: Array<string | undefined> = [];
+		const signal = new AbortController().signal;
+
+		const streamingNoBoundary = createHandoff(acpModel, okStream(capturedSessionIds), {
+			isStreaming: true,
+			canReuseLiveSession: () => true,
+		});
+		await streamingNoBoundary.handoff.generateDocument(undefined, {
+			model: acpModel,
+			signal,
+		});
+
+		const queuedSiblings = createHandoff(acpModel, okStream(capturedSessionIds), {
+			isStreaming: true,
+			canReuseLiveSession: () => false,
+		});
+		await queuedSiblings.handoff.generateDocument(undefined, {
+			model: acpModel,
+			autoTriggered: true,
+			liveTurnBoundary: true,
+			signal,
+		});
+
+		const speculativeAtBoundary = createHandoff(acpModel, okStream(capturedSessionIds), {
+			isStreaming: true,
+			canReuseLiveSession: () => true,
+		});
+		await speculativeAtBoundary.handoff.generateDocument(undefined, {
+			model: acpModel,
+			speculative: true,
+			liveTurnBoundary: true,
+			signal,
+		});
+
+		expect(capturedSessionIds).toHaveLength(3);
+		expect(capturedSessionIds[0]).toMatch(new RegExp(`^${streamingNoBoundary.sessionId}:side:`));
+		expect(capturedSessionIds[1]).toMatch(new RegExp(`^${queuedSiblings.sessionId}:side:`));
+		expect(capturedSessionIds[2]).toMatch(new RegExp(`^${speculativeAtBoundary.sessionId}:side:`));
+		expect(streamingNoBoundary.releasedSessionIds).toEqual([capturedSessionIds[0]!]);
+		expect(queuedSiblings.releasedSessionIds).toEqual([capturedSessionIds[1]!]);
+		expect(speculativeAtBoundary.releasedSessionIds).toEqual([capturedSessionIds[2]!]);
 	});
 });

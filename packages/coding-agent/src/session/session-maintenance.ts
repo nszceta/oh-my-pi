@@ -7295,6 +7295,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
 					autoTriggered: true,
+					liveTurnBoundary: true,
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {

@@ -99,6 +99,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { antigravityCliCanReuseLiveSession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -3902,6 +3903,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prepareConversationRequest: (model, context, options) =>
 				this.prepareConversationRequest(model, context, options),
 			releaseSideSession: sessionId => this.releaseSideSession(sessionId),
+			canReuseLiveSession: (model, sessionId) =>
+				antigravityCliCanReuseLiveSession(model, this.#providerSessionState, sessionId),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
