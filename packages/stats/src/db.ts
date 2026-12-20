@@ -25,6 +25,7 @@ import {
 } from "./spotlight-ingest";
 import type {
 	AgentType,
+	CompactionStats,
 	DailyActivityPoint,
 	FrustrationCounts,
 	MessageStats,
@@ -171,6 +172,13 @@ const MODEL_USAGE_SINCE_MS = Date.parse("2026-08-31T00:00:00Z");
 // approval recording shipped are re-parsed once so older cursors stay put.
 const TOOL_APPROVALS_BACKFILL_KEY = "tool_approvals_v1";
 const TOOL_APPROVALS_SINCE_MS = Date.parse("2026-11-01T00:00:00Z");
+// ACP/Neon telemetry & general compactions: existing databases may carry fake
+// zero-usage `antigravity-acp` tool-call rows, lack `context_tokens` and
+// `reasoning_tokens`, and lack rows in `compactions`. Drop cursors once for
+// ACP sessions and recent transcripts (leaving older non-ACP cursors intact)
+// and remove legacy fake zero-usage ACP rows immediately.
+const ACP_TELEMETRY_BACKFILL_KEY = "acp_telemetry_v1";
+const ACP_TELEMETRY_SINCE_MS = Date.parse("2026-11-01T00:00:00Z");
 // A reset fork (`/tan`) now leaves the requests, prompts, tool calls, approvals and Spotlight rows of its
 // copied prefix to its parent; a clone an older build synced before its parent still owns them. Re-parsing
 // the reset forks and their parents from byte zero once hands them back (see `replayInheritedPrefixes`).
@@ -257,6 +265,8 @@ function initializeStatsDatabase(database: Database): void {
 			cache_read_tokens INTEGER NOT NULL,
 			cache_write_tokens INTEGER NOT NULL,
 			total_tokens INTEGER NOT NULL,
+			context_tokens INTEGER,
+			reasoning_tokens INTEGER,
 			premium_requests REAL NOT NULL,
 			aiu_nano REAL,
 			cost_input REAL NOT NULL,
@@ -456,6 +466,24 @@ function initializeStatsDatabase(database: Database): void {
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_snapcompact_compactions_entry ON snapcompact_compactions(entry_id, timestamp);
 
+		-- All compaction entries across methods and providers (including ACP/Neon): context before/after each rewrite.
+		CREATE TABLE IF NOT EXISTS compactions (
+			session_file TEXT NOT NULL,
+			entry_id TEXT NOT NULL,
+			folder TEXT NOT NULL,
+			timestamp INTEGER NOT NULL,
+			method TEXT,
+			provider TEXT,
+			model TEXT,
+			api TEXT,
+			agent_type TEXT NOT NULL DEFAULT 'main',
+			tokens_before INTEGER NOT NULL,
+			tokens_after INTEGER,
+			PRIMARY KEY (session_file, entry_id)
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_compactions_entry ON compactions(entry_id, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_compactions_timestamp_provider ON compactions(timestamp, provider, model);
+
 		-- Tool approval prompts and their resolutions, keyed by (session_file, tool_call_id).
 		CREATE TABLE IF NOT EXISTS tool_approvals (
 			session_file TEXT NOT NULL,
@@ -524,6 +552,13 @@ function initializeStatsDatabase(database: Database): void {
 	// Server-reported Copilot AI credits (nano-AIU). NULL means unknown, never zero.
 	if (!messageColumns.some(column => column.name === "aiu_nano")) {
 		database.run("ALTER TABLE messages ADD COLUMN aiu_nano REAL");
+	}
+	// Provider-reported occupied context tokens and reasoning/thinking tokens. NULL means unreported.
+	if (!messageColumns.some(column => column.name === "context_tokens")) {
+		database.run("ALTER TABLE messages ADD COLUMN context_tokens INTEGER");
+	}
+	if (!messageColumns.some(column => column.name === "reasoning_tokens")) {
+		database.run("ALTER TABLE messages ADD COLUMN reasoning_tokens INTEGER");
 	}
 	if (!messageColumns.some(column => column.name === "cost_no_cache_input")) {
 		database.run("ALTER TABLE messages ADD COLUMN cost_no_cache_input REAL");
@@ -647,6 +682,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
+	backfillAcpTelemetry(database);
 	ensureRollupSchema(database);
 }
 
@@ -902,6 +938,45 @@ function reparseModifiedSince(database: Database, key: string, sinceMs: number):
 }
 
 /**
+ * One-shot upgrade pass for ACP/Neon telemetry and general compactions:
+ *   1. Removes pre-existing synthetic zero-usage `antigravity-acp` non-error rows
+ *      from `messages` immediately so queries are clean before the next sync.
+ *   2. Drops `file_offsets` for every session holding `antigravity-acp` rows and
+ *      for transcripts modified since {@link ACP_TELEMETRY_SINCE_MS} so the next
+ *      sync backfills `context_tokens`, `reasoning_tokens`, and `compactions`.
+ * Older non-ACP cursors stay untouched.
+ */
+function backfillAcpTelemetry(database: Database): void {
+	const row = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(ACP_TELEMETRY_BACKFILL_KEY);
+	if (row?.value === BACKFILL_COMPLETE) return;
+	database.transaction(() => {
+		database
+			.query(
+				"DELETE FROM file_offsets WHERE session_file IN (SELECT DISTINCT session_file FROM messages WHERE api = 'antigravity-acp') OR last_modified >= ?",
+			)
+			.run(ACP_TELEMETRY_SINCE_MS);
+		database.run(`
+			DELETE FROM messages
+			WHERE api = 'antigravity-acp'
+			  AND stop_reason <> 'error'
+			  AND input_tokens = 0
+			  AND output_tokens = 0
+			  AND cache_read_tokens = 0
+			  AND cache_write_tokens = 0
+			  AND total_tokens = 0
+			  AND cost_total = 0
+			  AND premium_requests = 0
+			  AND (aiu_nano IS NULL OR aiu_nano = 0)
+		`);
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(ACP_TELEMETRY_BACKFILL_KEY, BACKFILL_COMPLETE);
+	})();
+}
+
+/**
  * Hand each reset fork's copied prefix back to its parent once ({@link INHERITED_PREFIX_REPLAY_KEY}) by
  * dropping the cursors of the reset forks ({@link readResetFork}) and their parents: the sync rebuilds both
  * from byte zero, so a fork gives up every copied row and its parent takes them back when both land in
@@ -1089,6 +1164,14 @@ function isValidAiuNano(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isValidContextTokens(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isValidReasoningTokens(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 /**
  * Commit distinct transcripts' rows, reconciliation state, and cursors together; failure rolls back the batch.
  * `changes` counts stored rows inserted, updated or deleted (cursor bookkeeping excluded), so callers can
@@ -1245,6 +1328,42 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						.query("DELETE FROM snapcompact_compactions WHERE session_file = ? AND entry_id = ?")
 						.run(sessionFile, stored.entry_id).changes;
 				}
+				const parsedAllCompactions = new Map(result.compactions.map(row => [row.entryId, row]));
+				const storedAllCompactions = database
+					.query<
+						{
+							entry_id: string;
+							timestamp: number;
+							method: string | null;
+							provider: string | null;
+							model: string | null;
+							api: string | null;
+							tokens_before: number;
+							tokens_after: number | null;
+						},
+						[string]
+					>(
+						"SELECT entry_id, timestamp, method, provider, model, api, tokens_before, tokens_after FROM compactions WHERE session_file = ?",
+					)
+					.all(sessionFile);
+				for (const stored of storedAllCompactions) {
+					const parsed = parsedAllCompactions.get(stored.entry_id);
+					if (parsed?.timestamp !== stored.timestamp) {
+						reconcile = true;
+					} else if (
+						parsed.method === stored.method &&
+						parsed.provider === stored.provider &&
+						parsed.model === stored.model &&
+						parsed.api === stored.api &&
+						parsed.tokensBefore === stored.tokens_before &&
+						parsed.tokensAfter === stored.tokens_after
+					) {
+						continue;
+					}
+					changes += database
+						.query("DELETE FROM compactions WHERE session_file = ? AND entry_id = ?")
+						.run(sessionFile, stored.entry_id).changes;
+				}
 				if (replace) {
 					if (messages.length > 0) {
 						changes += database.query("DELETE FROM messages WHERE session_file = ?").run(sessionFile).changes;
@@ -1273,6 +1392,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 			updateToolResults(parsedRows(writes, result => result.toolResults)) +
 			upsertToolApprovals(parsedRows(writes, result => result.toolApprovals)) +
 			insertSnapcompactCompactions(parsedRows(writes, result => result.snapcompactCompactions)) +
+			insertCompactions(parsedRows(writes, result => result.compactions)) +
 			insertSpotlightSessions(parsedRows(writes, result => result.spotlight.sessions)) +
 			updateSpotlightTitles(parsedRows(writes, result => result.spotlight.titles)) +
 			upsertSpotlightShapes(parsedRows(writes, result => result.spotlight.shapes)) +
@@ -1351,6 +1471,8 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"cache_read_tokens",
 			"cache_write_tokens",
 			"total_tokens",
+			"context_tokens",
+			"reasoning_tokens",
 			"premium_requests",
 			"aiu_nano",
 			"cost_input",
@@ -1369,6 +1491,8 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			duration = excluded.duration,
 			ttft = excluded.ttft,
 			purpose = excluded.purpose,
+			context_tokens = excluded.context_tokens,
+			reasoning_tokens = excluded.reasoning_tokens,
 			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
 			aiu_nano = excluded.aiu_nano,
 			cost_input = excluded.cost_input,
@@ -1386,6 +1510,10 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
 			const reportedNano = s.usage.aiu?.nano;
 			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
+			const contextTokens = isValidContextTokens(s.usage.contextTokens) ? Math.round(s.usage.contextTokens) : null;
+			const reasoningTokens = isValidReasoningTokens(s.usage.reasoningTokens)
+				? Math.round(s.usage.reasoningTokens)
+				: null;
 			writer.add(
 				s.sessionFile,
 				[s.entryId, s.timestamp],
@@ -1406,6 +1534,8 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 					s.usage.cacheRead,
 					s.usage.cacheWrite,
 					s.usage.totalTokens,
+					contextTokens,
+					reasoningTokens,
 					s.usage.premiumRequests ?? 0,
 					aiuNano,
 					cost.input,
@@ -1465,6 +1595,12 @@ function rowToMessageStats(row: any): MessageStats {
 			cacheRead: row.cache_read_tokens,
 			cacheWrite: row.cache_write_tokens,
 			totalTokens: row.total_tokens,
+			...(row.context_tokens !== null && row.context_tokens !== undefined
+				? { contextTokens: row.context_tokens as number }
+				: {}),
+			...(row.reasoning_tokens !== null && row.reasoning_tokens !== undefined
+				? { reasoningTokens: row.reasoning_tokens as number }
+				: {}),
 			premiumRequests: row.premium_requests ?? 0,
 			...(row.aiu_nano !== null && row.aiu_nano !== undefined ? { aiu: { nano: row.aiu_nano as number } } : {}),
 			cost: {
@@ -2183,6 +2319,137 @@ export function insertSnapcompactCompactions(rows: Iterable<SnapcompactCompactio
 		}
 		return writer.finish();
 	});
+}
+
+/**
+ * Insert general compaction rows across all methods and providers. Forked
+ * transcripts copy compaction entries verbatim, so the fork guard keeps one row
+ * per `(entry_id, timestamp)` across the lineage.
+ */
+export function insertCompactions(rows: Iterable<CompactionStats>): number {
+	if (!db) return 0;
+	const writer = new ChunkedInsert(db, {
+		verb: "INSERT OR IGNORE",
+		table: "compactions",
+		columns: [
+			"session_file",
+			"entry_id",
+			"folder",
+			"timestamp",
+			"method",
+			"provider",
+			"model",
+			"api",
+			"agent_type",
+			"tokens_before",
+			"tokens_after",
+		],
+		identity: ["entry_id", "timestamp"],
+	});
+	return atomically(db, () => {
+		for (const row of rows) {
+			writer.add(
+				row.sessionFile,
+				[row.entryId, row.timestamp],
+				[
+					row.sessionFile,
+					row.entryId,
+					row.folder,
+					row.timestamp,
+					row.method,
+					row.provider,
+					row.model,
+					row.api,
+					row.agentType,
+					row.tokensBefore,
+					row.tokensAfter,
+				],
+			);
+		}
+		return writer.finish();
+	});
+}
+
+/** Filters for {@link getCompactions}. */
+export interface CompactionQueryOptions {
+	cutoff?: number | null;
+	provider?: string;
+	model?: string;
+	api?: string;
+	method?: string;
+	sessionFile?: string;
+	limit?: number;
+}
+
+interface CompactionSqlRow {
+	session_file: string;
+	entry_id: string;
+	folder: string;
+	timestamp: number;
+	method: string | null;
+	provider: string | null;
+	model: string | null;
+	api: string | null;
+	agent_type: string;
+	tokens_before: number;
+	tokens_after: number | null;
+}
+
+/** Query recorded compaction entries (newest first), optionally filtered by provider/model/api/method/session. */
+export function getCompactions(opts: CompactionQueryOptions = {}): CompactionStats[] {
+	if (!db) return [];
+	const clauses: string[] = [];
+	const params: (string | number)[] = [];
+	if (hasRangeCutoff(opts.cutoff)) {
+		clauses.push("timestamp >= ?");
+		params.push(opts.cutoff);
+	}
+	if (opts.provider !== undefined) {
+		clauses.push("provider = ?");
+		params.push(opts.provider);
+	}
+	if (opts.model !== undefined) {
+		clauses.push("model = ?");
+		params.push(opts.model);
+	}
+	if (opts.api !== undefined) {
+		clauses.push("api = ?");
+		params.push(opts.api);
+	}
+	if (opts.method !== undefined) {
+		clauses.push("method = ?");
+		params.push(opts.method);
+	}
+	if (opts.sessionFile !== undefined) {
+		clauses.push("session_file = ?");
+		params.push(opts.sessionFile);
+	}
+	const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+	const limitSql =
+		opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0
+			? ` LIMIT ${Math.floor(opts.limit)}`
+			: "";
+	const rows = db
+		.query<CompactionSqlRow, (string | number)[]>(
+			`SELECT session_file, entry_id, folder, timestamp, method, provider, model, api, agent_type, tokens_before, tokens_after
+			 FROM compactions
+			 ${where}
+			 ORDER BY timestamp DESC${limitSql}`,
+		)
+		.all(...params);
+	return rows.map(row => ({
+		sessionFile: row.session_file,
+		entryId: row.entry_id,
+		folder: row.folder,
+		timestamp: row.timestamp,
+		method: row.method,
+		provider: row.provider,
+		model: row.model,
+		api: row.api,
+		agentType: (row.agent_type as AgentType) ?? "main",
+		tokensBefore: row.tokens_before,
+		tokensAfter: row.tokens_after,
+	}));
 }
 
 /**

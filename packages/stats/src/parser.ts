@@ -9,6 +9,7 @@ import {
 	parseServiceTier,
 	resolveModelServiceTier,
 	type ServiceTierByFamily,
+	type StopReason,
 	type ToolCall,
 	type ToolResultMessage,
 	type Usage,
@@ -17,6 +18,7 @@ import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
 import type {
 	AgentType,
+	CompactionStats,
 	MessageStatsInput,
 	SessionEntry,
 	SessionMessageEntry,
@@ -122,6 +124,51 @@ function isToolResultMessage(entry: SessionEntry): entry is SessionMessageEntry 
 	return (entry as SessionMessageEntry).message?.role === "toolResult";
 }
 
+/** Active model attribution tracked across entries so compactions carry provider/model/api context. */
+export interface ActiveModelState {
+	provider: string;
+	model: string;
+	api: string | null;
+}
+
+function parseQualifiedModel(value: unknown, previous: ActiveModelState | undefined): ActiveModelState | undefined {
+	if (typeof value !== "string") return previous;
+	const slash = value.indexOf("/");
+	if (slash <= 0 || slash === value.length - 1) return previous;
+	const provider = value.slice(0, slash);
+	const model = value.slice(slash + 1);
+	const api = previous && previous.provider === provider && previous.model === model ? previous.api : null;
+	return { provider, model, api };
+}
+
+function trackActiveModel(entry: SessionEntry, current: ActiveModelState | undefined): ActiveModelState | undefined {
+	if (entry.type === "session_init") {
+		const typed = entry as SessionTypedEntry;
+		return parseQualifiedModel(typed.resolvedModel, current);
+	}
+	if (entry.type === "model_change") {
+		const typed = entry as SessionTypedEntry;
+		if (typed.role !== undefined && typed.role !== "default") return current;
+		return parseQualifiedModel(typed.model, current);
+	}
+	if (isAssistantMessage(entry)) {
+		const msg = entry.message as AssistantMessage;
+		if (
+			typeof msg.provider === "string" &&
+			msg.provider.length > 0 &&
+			typeof msg.model === "string" &&
+			msg.model.length > 0
+		) {
+			return {
+				provider: msg.provider,
+				model: msg.model,
+				api: typeof msg.api === "string" && msg.api.length > 0 ? msg.api : null,
+			};
+		}
+	}
+	return current;
+}
+
 /**
  * Build the row for a snapcompact compaction entry. Entries of other methods,
  * legacy entries without `tokensAfter`, and malformed ones yield null.
@@ -138,6 +185,41 @@ function extractSnapcompactCompaction(
 	const ts = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
 	if (!Number.isFinite(ts)) return null;
 	return { sessionFile, entryId: id, folder, timestamp: ts, tokensBefore, tokensAfter };
+}
+
+/**
+ * Build a general compaction row for any `type: "compaction"` entry regardless of
+ * method (`handoff`, `soft`, `snapcompact`, `remote`, `spotlight`, `shake`, `smolscan`,
+ * or unrecorded), attributed to the session's active model when known.
+ */
+function extractCompaction(
+	sessionFile: string,
+	folder: string,
+	entry: SessionEntry,
+	activeModel: ActiveModelState | undefined,
+	agentType: AgentType,
+): CompactionStats | null {
+	if (entry.type !== "compaction") return null;
+	const { id, timestamp, method, tokensBefore, tokensAfter } = entry as SessionTypedEntry;
+	if (typeof id !== "string" || id.length === 0) return null;
+	if (!isFiniteCount(tokensBefore) || tokensBefore < 0) return null;
+	const ts = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+	if (!Number.isFinite(ts)) return null;
+	const resolvedMethod = typeof method === "string" && method.length > 0 ? method : null;
+	const after = isFiniteCount(tokensAfter) && tokensAfter >= 0 ? Math.round(tokensAfter) : null;
+	return {
+		sessionFile,
+		entryId: id,
+		folder,
+		timestamp: ts,
+		method: resolvedMethod,
+		provider: activeModel?.provider ?? null,
+		model: activeModel?.model ?? null,
+		api: activeModel?.api ?? null,
+		agentType,
+		tokensBefore: Math.round(tokensBefore),
+		tokensAfter: after,
+	};
 }
 
 function parseApprovalTimestamp(value: unknown, fallbackEntryTimestamp?: string): number | undefined {
@@ -313,6 +395,46 @@ export function resolveUsageTotal(usage: UsageBucketView | null | undefined): nu
 }
 
 /**
+ * Whether an `antigravity-acp` assistant message carries no model usage.
+ *
+ * ACP emits an intermediate assistant message for each parked MCP tool call
+ * (`stopReason: "toolUse"`) and only reports cumulative prompt token totals
+ * once when the ACP prompt finishes; imported/system ACP entries can also carry
+ * an all-zero usage payload. Those steps still populate `tool_calls` and user
+ * reply links, but must not create fake zero-usage rows in `messages` (which
+ * would inflate request counts and dilute averages). Error turns
+ * (`stopReason === "error"`) are always kept so error tracking stays accurate.
+ */
+function isZeroUsageAcpEntry(api: string, stopReason: StopReason, usage: MessageStatsInput["usage"]): boolean {
+	if (api !== "antigravity-acp") return false;
+	if (stopReason === "error") return false;
+	const orchestration = usage.orchestration;
+	const hasTokens =
+		usage.input > 0 ||
+		usage.output > 0 ||
+		usage.cacheRead > 0 ||
+		usage.cacheWrite > 0 ||
+		usage.totalTokens > 0 ||
+		(usage.reasoningTokens ?? 0) > 0 ||
+		(isFiniteCount(orchestration?.input) && orchestration.input > 0) ||
+		(isFiniteCount(orchestration?.output) && orchestration.output > 0) ||
+		(isFiniteCount(orchestration?.cacheRead) && orchestration.cacheRead > 0);
+	if (hasTokens) return false;
+	const cost = usage.cost;
+	const hasCost =
+		cost !== undefined &&
+		((isFiniteCount(cost.total) && cost.total > 0) ||
+			(isFiniteCount(cost.input) && cost.input > 0) ||
+			(isFiniteCount(cost.output) && cost.output > 0) ||
+			(isFiniteCount(cost.cacheRead) && cost.cacheRead > 0) ||
+			(isFiniteCount(cost.cacheWrite) && cost.cacheWrite > 0));
+	if (hasCost) return false;
+	if ((usage.premiumRequests ?? 0) > 0) return false;
+	if (isFiniteCount(usage.aiu?.nano) && usage.aiu.nano > 0) return false;
+	return true;
+}
+
+/**
  * Extract stats from an assistant message entry.
  *
  * Session JSONL on disk is not guaranteed to match the current
@@ -356,12 +478,24 @@ function extractStats(
 	const tier = servedTier ?? resolveModelServiceTier(currentServiceTier, model);
 	const derived =
 		recorded > 0 ? recorded : getPremiumServiceTierRequests(tier, model, { served: servedTier !== undefined });
+	// ACP uses contextTokens = 0 as an "occupancy not yet reported" sentinel; only positive counts carry occupancy.
+	const contextTokens =
+		isFiniteCount(rawUsage.contextTokens) && rawUsage.contextTokens > 0
+			? Math.round(rawUsage.contextTokens)
+			: undefined;
+	// Reasoning tokens are nullable: 0 is an explicit reported zero, whereas absent/invalid means unknown.
+	const reasoningTokens =
+		isFiniteCount(rawUsage.reasoningTokens) && rawUsage.reasoningTokens >= 0
+			? Math.round(rawUsage.reasoningTokens)
+			: undefined;
 	const wellFormed =
 		isFiniteCount(rawUsage.input) &&
 		isFiniteCount(rawUsage.output) &&
 		isFiniteCount(rawUsage.cacheRead) &&
 		isFiniteCount(rawUsage.cacheWrite) &&
-		isFiniteCount(rawUsage.totalTokens);
+		isFiniteCount(rawUsage.totalTokens) &&
+		rawUsage.contextTokens === contextTokens &&
+		rawUsage.reasoningTokens === reasoningTokens;
 	const usage: MessageStatsInput["usage"] =
 		wellFormed && derived === recorded
 			? (rawUsage as Usage)
@@ -374,12 +508,19 @@ function extractStats(
 					// A present finite provider total stays authoritative; a missing
 					// or malformed one (absent, string, NaN) is derived from the buckets.
 					totalTokens: resolveUsageTotal(rawUsage),
+					contextTokens,
+					reasoningTokens,
 					// An omitted `cost` must stay omitted: `resolveStoredCost` reads
 					// absence as "no recorded price" and estimates the request, while
 					// a zero would read as an explicitly free request.
 					cost: rawUsage.cost,
 					premiumRequests: derived,
 				};
+
+	// A message persisted without a terminal stop reason never completed
+	// normally: classify by whether it carried an error.
+	const stopReason: StopReason = msg.stopReason ?? (msg.errorMessage ? "error" : "aborted");
+	if (isZeroUsageAcpEntry(msg.api, stopReason, usage)) return null;
 
 	return {
 		sessionFile,
@@ -391,9 +532,7 @@ function extractStats(
 		timestamp: coerceEntryTimestamp(msg.timestamp, entry),
 		duration: msg.duration ?? null,
 		ttft: msg.ttft ?? null,
-		// A message persisted without a terminal stop reason never completed
-		// normally: classify by whether it carried an error.
-		stopReason: msg.stopReason ?? (msg.errorMessage ? "error" : "aborted"),
+		stopReason,
 		errorMessage: msg.errorMessage ?? null,
 		usage,
 		agentType,
@@ -659,21 +798,23 @@ class ReplyTracker {
 	}
 }
 
-/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, the awaited replies and the Spotlight state. */
+/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, active model, awaited replies and Spotlight state. */
 function scanPrefixState(
 	bytes: Uint8Array,
 	spotlight: SpotlightCollector,
 	replies: ReplyTracker,
 	inherited: InheritedPrefix,
-): ServiceTierByFamily | undefined {
+): { serviceTier: ServiceTierByFamily | undefined; activeModel: ActiveModelState | undefined } {
 	let currentServiceTier: ServiceTierByFamily | undefined;
+	let currentModel: ActiveModelState | undefined;
 	visitSessionEntriesLenient(bytes, entry => {
 		replies.visit(entry);
 		const inheritedEntry = inherited.visit(entry);
+		currentModel = trackActiveModel(entry, currentModel);
 		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
 		else spotlight.visit(entry, inheritedEntry);
 	});
-	return currentServiceTier;
+	return { serviceTier: currentServiceTier, activeModel: currentModel };
 }
 
 /** `TAN_FORK_BOUNDARY_CUSTOM_TYPE` of coding-agent's session entries: a `/tan` clone's end-of-copy marker. */
@@ -786,6 +927,8 @@ export interface SessionParserState {
 	mtimeMs: number;
 	checkpoint: string;
 	serviceTier: ServiceTierByFamily | null;
+	/** Active model at cursor end so tail-parsed compactions retain provider/model/api attribution. */
+	activeModel?: ActiveModelState | null;
 	/** This cursor was unreadable during reconciliation; retry from byte zero even if the file is unchanged. */
 	replayPending?: true;
 	/** Absent in cursors persisted before the Spotlight tables; such a tail parse starts from an empty state. */
@@ -802,6 +945,7 @@ export interface ParseSessionResult {
 	toolResults: ToolResultLink[];
 	toolApprovals: ToolApprovalStats[];
 	snapcompactCompactions: SnapcompactCompactionStats[];
+	compactions: CompactionStats[];
 	spotlight: SpotlightParseRows;
 	newOffset: number;
 	parserState?: SessionParserState;
@@ -843,6 +987,7 @@ export async function parseSessionFile(
 	let start = fromOffset;
 	let reset = false;
 	let currentServiceTier: ServiceTierByFamily | undefined;
+	let currentModel: ActiveModelState | undefined;
 	let info: nodeFs.Stats;
 	let checkpoint: string;
 	let read: number;
@@ -855,6 +1000,7 @@ export async function parseSessionFile(
 	const toolResults: ToolResultLink[] = [];
 	const approvalsById = new Map<string, ToolApprovalStats>();
 	const snapcompactCompactions: SnapcompactCompactionStats[] = [];
+	const compactions: CompactionStats[] = [];
 	// First call per id: the row `INSERT OR IGNORE` keeps, so it can be written with its result.
 	const callsById = new Map<string, ToolCallStats>();
 	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
@@ -867,13 +1013,18 @@ export async function parseSessionFile(
 		// The parent's copied calls bill to the parent, whichever transcript syncs first.
 		const inheritedCall = inherited.visit(entry);
 		spotlight.visit(entry, inheritedCall);
+		currentModel = trackActiveModel(entry, currentModel);
 		if (isServiceTierChange(entry)) {
 			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
 			return;
 		}
-		const compaction = extractSnapcompactCompaction(sessionPath, folder, entry);
-		if (compaction) {
-			snapcompactCompactions.push(compaction);
+		if (entry.type === "compaction") {
+			const snapCompaction = extractSnapcompactCompaction(sessionPath, folder, entry);
+			if (snapCompaction) snapcompactCompactions.push(snapCompaction);
+			if (!inheritedCall) {
+				const compaction = extractCompaction(sessionPath, folder, entry, currentModel, agentType);
+				if (compaction) compactions.push(compaction);
+			}
 			return;
 		}
 		const approval = extractToolApproval(sessionPath, folder, entry);
@@ -966,12 +1117,15 @@ export async function parseSessionFile(
 			bytes = await file.slice(readStart, info.size).bytes();
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
+				currentModel = state?.activeModel ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
 				replies = new ReplyTracker(state?.pendingReplies);
 			} else {
 				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
 				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
+				const scanned = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
+				currentServiceTier = scanned.serviceTier;
+				currentModel = scanned.activeModel;
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
 			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
@@ -995,6 +1149,7 @@ export async function parseSessionFile(
 				toolResults: [],
 				toolApprovals: [],
 				snapcompactCompactions: [],
+				compactions: [],
 				spotlight: emptySpotlightRows(),
 				newOffset: fromOffset,
 			};
@@ -1011,6 +1166,7 @@ export async function parseSessionFile(
 		toolResults,
 		toolApprovals: [...approvalsById.values()],
 		snapcompactCompactions,
+		compactions,
 		spotlight: spotlight.rows,
 		newOffset,
 		reset,
@@ -1023,6 +1179,7 @@ export async function parseSessionFile(
 			mtimeMs: info.mtimeMs,
 			checkpoint,
 			serviceTier: currentServiceTier ?? null,
+			activeModel: currentModel ?? null,
 			spotlight: spotlight.state,
 			pendingReplies: replies.state,
 		},

@@ -10,6 +10,7 @@ import { refreshRollups } from "./rollup";
 import { formatStatsDashboardUrl, startServer } from "./server";
 
 export {
+	getCompactions,
 	getDashboardStats,
 	getToolDashboardStats,
 	getTotalMessageCount,
@@ -18,7 +19,7 @@ export {
 	smokeTestSyncWorker,
 	syncAllSessions,
 } from "./aggregator";
-export { closeDb } from "./db";
+export { closeDb, type CompactionQueryOptions } from "./db";
 export { refreshRollups } from "./rollup";
 export type { StatsJudge, StatsJudgeProvider } from "./frustration";
 export { getGainDashboardStats } from "./gain-aggregator";
@@ -39,6 +40,7 @@ export {
 } from "./spotlight-aggregator";
 export type {
 	AggregatedStats,
+	CompactionStats,
 	DashboardStats,
 	FolderStats,
 	MessageStats,

@@ -4,7 +4,9 @@ import { getAgentDbPath, getStatsDbPath, isRecord, logger, workerHostEntry } fro
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	applySessionParseResults,
+	type CompactionQueryOptions,
 	completeSessionSync,
+	getCompactions as dbGetCompactions,
 	getRecentErrors as dbGetRecentErrors,
 	getRecentRequests as dbGetRecentRequests,
 	type FileOffset,
@@ -50,6 +52,7 @@ import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 // JavaScript entry. Standalone source `omp-stats` keeps using this package's
 // own sync-worker source file.
 import type {
+	CompactionStats,
 	DashboardStats,
 	FolderStats,
 	MessageStats,
@@ -452,6 +455,7 @@ async function syncAllSessionsLocked(
 			result.toolResults.length +
 			result.toolApprovals.length +
 			result.snapcompactCompactions.length +
+			result.compactions.length +
 			spotlightRowCount(result.spotlight);
 		if (pending.length >= SYNC_BATCH_FILES || pendingRows >= SYNC_BATCH_ROWS) flush();
 	};
@@ -611,6 +615,11 @@ export async function getRecentRequests(limit?: number): Promise<MessageStats[]>
 export async function getRecentErrors(range?: string | null, limit?: number): Promise<MessageStats[]> {
 	await initDb();
 	return dbGetRecentErrors(limit, getTimeRangeConfig(range).cutoff);
+}
+
+export async function getCompactions(opts?: CompactionQueryOptions): Promise<CompactionStats[]> {
+	await initDb();
+	return dbGetCompactions(opts);
 }
 
 /**

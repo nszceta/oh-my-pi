@@ -962,6 +962,63 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		}
 	});
 
+	it("emits occupied contextTokens from usage_update and reasoningTokens on final turn while parked tool steps carry zero billed tokens", async () => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						options.onUpdate({
+							sessionId,
+							update: { sessionUpdate: "usage_update", used: 64_000, size: 1_000_000 },
+						});
+						announce(options, sessionId, "t1");
+						await options.onCall("read_file", { AbsolutePath: "a" }, sessionId);
+						options.onUpdate({
+							sessionId,
+							update: { sessionUpdate: "usage_update", used: 92_500, size: 1_000_000 },
+						});
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: EARLIER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			expect(parked.output.stopReason).toBe("toolUse");
+			expect(parked.output.usage).toMatchObject({
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				contextTokens: 64_000,
+			});
+			expect(parked.output.usage.reasoningTokens).toBeUndefined();
+			messages.push(parked.output, readResult(parked, "A"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({
+				input: 4_349,
+				output: 262,
+				cacheRead: 14_811,
+				totalTokens: 19_422,
+				contextTokens: 92_500,
+				reasoningTokens: 170,
+			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
 	it("runs a tool call whose announcement arrives late, then orders the next call after its own announcement", async () => {
 		const harness = new Harness();
 		const announcementTimeoutMs = 2_000;

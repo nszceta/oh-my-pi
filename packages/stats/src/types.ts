@@ -290,6 +290,30 @@ export interface SnapcompactCompactionStats {
 	tokensAfter: number;
 }
 
+/** One compaction entry of any method: context size before and after it, with active session model attribution. */
+export interface CompactionStats {
+	sessionFile: string;
+	/** Compaction entry ID */
+	entryId: string;
+	/** Folder/project path (extracted from session filename) */
+	folder: string;
+	/** Compaction timestamp (Unix ms) */
+	timestamp: number;
+	/** Compaction method (`snapcompact`, `handoff`, `soft`, `remote`, `spotlight`, `shake`, `smolscan`), or null when unrecorded. */
+	method: string | null;
+	/** Active provider at the time of compaction, when known from prior assistant turns or model changes. */
+	provider: string | null;
+	/** Active model at the time of compaction, when known. */
+	model: string | null;
+	/** Active API at the time of compaction, when known. */
+	api: string | null;
+	/** Which agent produced the compaction (main agent, task subagent, advisor). */
+	agentType: AgentType;
+	tokensBefore: number;
+	/** Projected context tokens after the rewrite, or null when unrecorded (legacy or imported entries). */
+	tokensAfter: number | null;
+}
+
 /**
  * Tool approval prompt lifecycle extracted from `tool_approval_requested` and
  * `tool_approval_resolved` custom journal entries. Request and resolution can
