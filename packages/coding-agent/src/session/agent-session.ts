@@ -1873,6 +1873,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#yieldTerminationPending = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
+	/** Dormant provider session handles captured on dispose for an in-process warm revive. */
+	#retainedClosedProviderSessions: Map<string, ProviderSessionState> | undefined;
+	/** Sink notified when dispose closes provider sessions and retains dormant revive handles. */
+	#onRetainedClosedProviderSessions: ((retained: Map<string, ProviderSessionState> | undefined) => void) | undefined;
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
 	readonly #cacheWarmer: CacheWarmer | undefined;
@@ -4360,6 +4364,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Provider-scoped mutable state store for transport/session caches. */
 	get providerSessionState(): Map<string, ProviderSessionState> {
 		return this.#providerSessionState;
+	}
+
+	/**
+	 * Register a one-shot sink notified when `dispose()` closes provider sessions and
+	 * collects dormant `retainClosedForRevive()` handles (cleared after dispose).
+	 */
+	setRetainedProviderSessionsSink(
+		sink: ((retained: Map<string, ProviderSessionState> | undefined) => void) | undefined,
+	): void {
+		this.#onRetainedClosedProviderSessions = sink;
+	}
+
+	/**
+	 * Take dormant provider session handles captured when this session closed on dispose
+	 * (for in-process warm revival after parking). Returns undefined when none were kept.
+	 */
+	takeRetainedClosedProviderSessions(): Map<string, ProviderSessionState> | undefined {
+		const retained = this.#retainedClosedProviderSessions;
+		this.#retainedClosedProviderSessions = undefined;
+		return retained;
+	}
+
+	/**
+	 * Seed dormant provider session handles carried across an in-process warm revive
+	 * into this session's provider-state map (skipping keys already populated).
+	 */
+	restoreRetainedProviderSessions(retained: ReadonlyMap<string, ProviderSessionState>): void {
+		for (const [providerKey, state] of retained) {
+			if (!this.#providerSessionState.has(providerKey)) {
+				this.#providerSessionState.set(providerKey, state);
+			}
+		}
 	}
 
 	/** Request preference from the live setting for the current model's API. */
@@ -9026,9 +9062,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#closeAllProviderSessions(reason: string): void {
 		this.#closeRetiredProviderSessions();
+		const retainForRevive = reason === "dispose";
+		let retained: Map<string, ProviderSessionState> | undefined;
 		for (const [providerKey, state] of this.#providerSessionState) {
 			try {
 				state.close();
+				if (retainForRevive) {
+					const kept = state.retainClosedForRevive?.();
+					if (kept) {
+						retained ??= new Map();
+						retained.set(providerKey, kept);
+					}
+				}
 			} catch (error) {
 				logger.warn("Failed to close provider session state", {
 					providerKey,
@@ -9038,7 +9083,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		this.#retainedClosedProviderSessions = retained;
 		this.#providerSessionState.clear();
+		if (retainForRevive) {
+			const sink = this.#onRetainedClosedProviderSessions;
+			this.#onRetainedClosedProviderSessions = undefined;
+			sink?.(retained);
+		}
 	}
 
 	freshSession(): FreshSessionResult | undefined {

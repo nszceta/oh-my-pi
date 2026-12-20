@@ -1405,4 +1405,159 @@ describe("AgyHost on-disk conversations", () => {
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
+
+	it("reloads an owned tip checkpoint in place after close() instead of forking a new UUID", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const forkCalls: unknown[] = [];
+
+		function createCheckpointStore(geminiDir: string, id: string): void {
+			const file = conversationStorePath(geminiDir, id);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			const db = new Database(file);
+			try {
+				db.run(`
+					CREATE TABLE trajectory_meta (
+						cascade_id TEXT NOT NULL,
+						trajectory_id TEXT NOT NULL,
+						trajectory_type INTEGER NOT NULL
+					);
+					CREATE TABLE steps (
+						idx INTEGER PRIMARY KEY,
+						step_type INTEGER NOT NULL,
+						data BLOB NOT NULL
+					);
+					CREATE TABLE parent_references (
+						idx INTEGER PRIMARY KEY,
+						data BLOB NOT NULL
+					);
+					CREATE TABLE gen_metadata (
+						idx INTEGER PRIMARY KEY,
+						data BLOB NOT NULL
+					);
+					CREATE TABLE executor_metadata (
+						idx INTEGER PRIMARY KEY,
+						data BLOB NOT NULL
+					);
+				`);
+				db.run("INSERT INTO trajectory_meta (cascade_id, trajectory_id, trajectory_type) VALUES (?, ?, ?)", [
+					id,
+					crypto.randomUUID(),
+					1,
+				]);
+			} finally {
+				db.close();
+			}
+		}
+
+		function appendCheckpointRows(geminiDir: string, id: string, text: string): void {
+			const db = new Database(conversationStorePath(geminiDir, id));
+			try {
+				const next = (table: string) =>
+					db.query<{ n: number }, []>(`SELECT coalesce(max(idx) + 1, 0) AS n FROM ${table}`).get()?.n ?? 0;
+				db.run("INSERT INTO steps (idx, step_type, data) VALUES (?, 10, ?)", [next("steps"), Buffer.from(text)]);
+				db.run("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", [next("gen_metadata"), Buffer.from(text)]);
+				db.run("INSERT INTO executor_metadata (idx, data) VALUES (?, ?)", [
+					next("executor_metadata"),
+					Buffer.from(text),
+				]);
+			} finally {
+				db.close();
+			}
+		}
+
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({
+						protocolVersion: 1,
+						agentCapabilities: { sessionCapabilities: { fork: {} } },
+					}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						createCheckpointStore(options.geminiDir, sessionId);
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async (params: { sessionId: string }) => {
+						harness.loadSessions.push(params.sessionId);
+						return { configOptions: [] };
+					},
+					unstable_forkSession: async (params: unknown) => {
+						forkCalls.push(params);
+						return { sessionId: crypto.randomUUID(), configOptions: [] };
+					},
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
+						prompts.push(params.prompt);
+						appendCheckpointRows(options.geminiDir, params.sessionId, promptText(params.prompt));
+						harness.emitText(options, params.sessionId, `reply-${prompts.length}`);
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const exited = Promise.withResolvers<number>();
+				const transport: AgyTransport & { closed: boolean } = {
+					connection,
+					exited: exited.promise,
+					closed: false,
+					close() {
+						this.closed = true;
+						exited.resolve(0);
+					},
+				};
+				harness.transports.push(transport as unknown as FakeTransport);
+				return Promise.resolve(transport);
+			},
+		});
+
+		try {
+			const messages: Message[] = [user("initial task")];
+			const first = await run(host, harness, messages, harness.geminiDir, "v1");
+			expect(first.output.providerPayload?.type).toBe("antigravityCli");
+			expect(
+				first.output.providerPayload?.type === "antigravityCli" && first.output.providerPayload.checkpoint,
+			).toBeTruthy();
+
+			// Simulate subagent park: close() kills the ACP transport, retainClosedForRevive() keeps ownership.
+			host.close();
+			expect(harness.transports[0]!.closed).toBe(true);
+			const retained = host.retainClosedForRevive();
+			expect(retained).toBe(host);
+
+			// Follow-up turn on the retained closed host loads the same conversation UUID in place without forking.
+			messages.push(first.output, user("follow-up fix"));
+			const second = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(second.output.stopReason).toBe("stop");
+			expect(forkCalls).toEqual([]);
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toEqual([harness.sessions[0]]);
+			expect(host.conversationId).toBe(harness.sessions[0]);
+			expect(promptText(prompts[1]!)).toBe("follow-up fix");
+			expect(promptText(prompts[1]!)).not.toContain("Earlier conversation");
+
+			// If a failed prompt left extra steps past the checkpoint (rewind), the same owned host must still fork.
+			host.close();
+			appendCheckpointRows(harness.geminiDir, harness.sessions[0]!, "failed-attempt-residue");
+			messages.push(second.output, user("after failed attempt"));
+			const third = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(third.output.stopReason).toBe("stop");
+			expect(forkCalls).toEqual([]);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions[1]).not.toBe(harness.sessions[0]);
+			expect(host.conversationId).toBe(harness.loadSessions[1]);
+
+			// After full dispose(), ownership is cleared and retainClosedForRevive() returns undefined.
+			await host.dispose();
+			expect(host.retainClosedForRevive()).toBeUndefined();
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
 });
