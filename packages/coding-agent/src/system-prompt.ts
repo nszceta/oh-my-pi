@@ -1208,8 +1208,28 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// tree/roots, active repo) and session append text form one trailing
 	// `<project-context>` block after every static block, so sessions in
 	// different directories share the static prefix and the Anthropic head
-	// cache breakpoint lands right before this block.
-	const project = prompt.doc(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt });
+	// cache breakpoint lands right before this block. Omit context files
+	// already rendered verbatim in block 0 (e.g. a custom `systemPromptTemplate`
+	// iterating `contextFiles`) so AGENTS.md is never sent twice.
+	const renderedInstructionPaths = new Set(
+		sources.filter(source => source.kind === "instruction-files").map(source => source.label),
+	);
+	const projectContextFiles =
+		renderedInstructionPaths.size === 0
+			? promptContextFiles
+			: promptContextFiles.filter(
+					file =>
+						!(
+							renderedInstructionPaths.has(file.path) &&
+							file.content.length > 0 &&
+							rendered.text.includes(file.content)
+						),
+				);
+	const project = prompt.doc(projectPromptTemplate, {
+		...data,
+		contextFiles: projectContextFiles,
+		activeRepoContext: activeRepoContextPrompt,
+	});
 	if (resolvedAppendPrompt) project.block("append").append(resolvedAppendPrompt);
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {

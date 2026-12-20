@@ -57,7 +57,7 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 ```
 {% endif %}
 {% endif %}
-{% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
+{% if toolNames or hasOmittedMcpTools %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}{% if hasOmittedMcpTools %}{% if toolNames %}; plus {% endif %}enabled `mcp__*` tools (call by their `mcp__<server>_<tool>` name){% endif %}.{% endif %}
 </prelude>
 
 {% if inlineTopics %}

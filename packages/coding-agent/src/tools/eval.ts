@@ -58,6 +58,7 @@ import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
+import { isMCPToolName } from "./builtin-names";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
@@ -127,6 +128,13 @@ const MAX_VIEW_JSON_CHARS = 32 * 1024;
 const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
+/**
+ * Cap on `mcp__*` tool names listed inline in `eval`'s tool description.
+ * Beyond this threshold, MCP tools stay callable via `tool.<name>(args)` using
+ * the `mcp__<server>_<tool>` names already advertised in `## MCP Tool Commands`
+ * or top-level tool declarations, avoiding multi-kilotoken schema bloat.
+ */
+const MAX_EVAL_LISTED_MCP_TOOL_NAMES = 8;
 
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
@@ -144,12 +152,27 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		const firstCall = options.firstCallGuides && !options.inlineTopics && hasEvalPreludeGuide(prelude);
 		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
+	let toolNames = options.toolNames;
+	let hasOmittedMcpTools = false;
+	if (toolNames && toolNames.length > MAX_EVAL_LISTED_MCP_TOOL_NAMES) {
+		const nonMcp: string[] = [];
+		let mcpCount = 0;
+		for (const name of toolNames) {
+			if (isMCPToolName(name)) mcpCount += 1;
+			else nonMcp.push(name);
+		}
+		if (mcpCount > MAX_EVAL_LISTED_MCP_TOOL_NAMES) {
+			toolNames = nonMcp;
+			hasOmittedMcpTools = true;
+		}
+	}
 	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
 	const description = prompt.doc(evalDescription, {
 		...evalTemplateContext(options),
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
-		toolNames: options.toolNames,
+		toolNames,
+		hasOmittedMcpTools,
 		inlineTopics: inlineTopics !== undefined,
 	});
 	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
