@@ -744,4 +744,48 @@ describe("ACP context, reasoning, zero-usage filtering, and compaction telemetry
 			maxContextTokens: null,
 		});
 	});
+
+	it("skips non-object JSON lines in transcripts without crashing replay", async () => {
+		const dir = path.join(getSessionsDir(), "--proj-non-object--");
+		await fs.mkdir(dir, { recursive: true });
+		const file = path.join(dir, "2026-12-19T00-00-00-000Z_non-object.jsonl");
+		const lines = [
+			JSON.stringify({ type: "session", id: "sess-non-obj", timestamp: iso(0) }),
+			'"stray-string"',
+			"42",
+			"true",
+			"null",
+			"[1, 2, 3]",
+			JSON.stringify({
+				type: "message",
+				id: "acp-after-junk",
+				timestamp: iso(1_000),
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "ok" }],
+					api: "antigravity-acp",
+					provider: "antigravity-cli",
+					model: "gemini-4-neon",
+					stopReason: "stop",
+					timestamp: T0 + 1_000,
+					usage: {
+						input: 1_000,
+						output: 200,
+						cacheRead: 4_000,
+						cacheWrite: 0,
+						totalTokens: 5_200,
+						contextTokens: 5_200,
+						reasoningTokens: 80,
+						cost: { input: 0.003, output: 0.003, cacheRead: 0.0006, cacheWrite: 0, total: 0.0066 },
+					},
+				},
+			}),
+		];
+		await Bun.write(file, `${lines.join("\n")}\n`);
+
+		const parsed = await parseSessionFile(file);
+		expect(parsed.stats.map(s => s.entryId)).toEqual(["acp-after-junk"]);
+		expect(parsed.stats[0]?.usage.contextTokens).toBe(5_200);
+		expect(parsed.stats[0]?.usage.reasoningTokens).toBe(80);
+	});
 });

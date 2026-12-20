@@ -708,7 +708,8 @@ function parseJsonLine(bytes: Uint8Array, start: number, end: number): SessionEn
 	while (end > start && bytes[end - 1] === CR) end--;
 	if (end <= start) return null;
 	try {
-		return JSON.parse(jsonLineDecoder.decode(bytes.subarray(start, end))) as SessionEntry;
+		const parsed: unknown = JSON.parse(jsonLineDecoder.decode(bytes.subarray(start, end)));
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as SessionEntry) : null;
 	} catch {
 		return null;
 	}
