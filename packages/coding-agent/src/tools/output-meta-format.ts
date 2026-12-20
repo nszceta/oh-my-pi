@@ -28,6 +28,8 @@ export interface TruncationMeta {
 	nextOffset?: number;
 	/** The single shown line is a byte-capped preview of one oversized line; renders a "partial" notice. */
 	partialLine?: boolean;
+	/** True when the tool already inlined its own pagination/truncation footer in `content`; `formatOutputNotice` skips duplicating it. */
+	noticeInlined?: true;
 }
 
 /** Source resolution info for the output; `report` is a complete aggregate whose entries may hold incomplete captures. */
@@ -234,7 +236,9 @@ function formatLimitNotice(reached: number, noun: string, suggestion: number | u
 export function formatOutputNotice(meta: OutputMeta | undefined): string {
 	if (!meta) return "";
 	const parts: string[] = [];
-	if (meta.truncation) parts.push(formatTruncationMetaNotice(meta.truncation, meta.source));
+	if (meta.truncation && !meta.truncation.noticeInlined) {
+		parts.push(formatTruncationMetaNotice(meta.truncation, meta.source));
+	}
 	if (meta.artifactError) parts.push(formatArtifactErrorNotice(meta.artifactError));
 
 	const { matchLimit, resultLimit, headLimit, columnTruncated: c }: LimitsMeta = meta.limits ?? {};

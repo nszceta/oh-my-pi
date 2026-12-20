@@ -1,6 +1,6 @@
 import { type ElidedRange, formatSingleLine } from "./details/read";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
@@ -11,6 +11,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	noTruncResult,
+	saveOutputArtifact,
 	type TruncationResult,
 	truncateHead,
 	truncateHeadBytes,
@@ -30,6 +31,7 @@ import { isRawSelector, type ParsedSelector, resolveTailSelector, selToOffsetLim
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
+import { formatFullOutputReference } from "./output-meta-format";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, type TruncationMetaInput } from "./output-meta";
 import { toolResult } from "./tool-result";
 
@@ -314,6 +316,92 @@ export function formatSummaryElisionFooter(
 }
 export const READ_CHUNK_SIZE = 8 * 1024;
 
+/** Maximum requested lines returned inline for a single explicit-selector text read page. */
+export const EXPLICIT_RANGE_MAX_LINES = 120;
+/** Maximum display UTF-8 bytes returned inline for a single explicit-selector text read page. */
+export const EXPLICIT_RANGE_MAX_BYTES = 6 * 1024;
+
+export interface ExplicitRangePaginationNoticeOptions {
+	/** Model-facing path (exact, cwd-relative or absolute) for the `next: read ...` hint. */
+	readPath: string;
+	/** Requested line spans shown on this page (1-indexed inclusive). */
+	shownSpans: readonly { startLine: number; endLine: number }[];
+	/** Total in-bounds selected lines in the request, when known. */
+	totalSelectedLines?: number;
+	/** Total selected range description (e.g. "1-480", "101-480", "1-150,300-480", "100-"). */
+	selectedRangeLabel: string;
+	/** Exact selector for the remaining pages (e.g. "121-480", "raw:121-480", "121-150,300-480"). */
+	nextSelector: string;
+	/** Limit that triggered pagination on this page. */
+	truncatedBy: "lines" | "bytes";
+	/** Byte limit shown when `truncatedBy === "bytes"`. */
+	maxBytes?: number;
+	/** Session artifact id (`local://<id>.log`) holding the complete selected output, if saved. */
+	artifactId?: string;
+}
+
+/** Format a deterministic inline pagination footer for oversized explicit-selector reads. */
+export function formatExplicitRangePaginationNotice(options: ExplicitRangePaginationNoticeOptions): string {
+	const shownLabel = options.shownSpans.map(span => `${span.startLine}-${span.endLine}`).join(",");
+	const isSimpleFromStart =
+		options.shownSpans.length === 1 &&
+		options.shownSpans[0].startLine === 1 &&
+		options.totalSelectedLines !== undefined &&
+		options.selectedRangeLabel === `1-${options.totalSelectedLines}`;
+	const byteLimitSuffix =
+		options.truncatedBy === "bytes"
+			? `${formatBytes(options.maxBytes ?? EXPLICIT_RANGE_MAX_BYTES)} limit`
+			: undefined;
+
+	let base: string;
+	if (isSimpleFromStart) {
+		base = `Showing lines ${shownLabel} of ${options.totalSelectedLines}`;
+		if (byteLimitSuffix) base += ` (${byteLimitSuffix})`;
+	} else if (options.totalSelectedLines !== undefined) {
+		const meta = byteLimitSuffix ? `${options.selectedRangeLabel}, ${byteLimitSuffix}` : options.selectedRangeLabel;
+		base = `Showing lines ${shownLabel} of ${options.totalSelectedLines} selected (${meta})`;
+	} else {
+		const meta = byteLimitSuffix
+			? `selected ${options.selectedRangeLabel}, ${byteLimitSuffix}`
+			: `selected ${options.selectedRangeLabel}`;
+		base = `Showing lines ${shownLabel} (${meta})`;
+	}
+
+	const clauses = [base, `next: read ${options.readPath}:${options.nextSelector}`];
+	if (options.artifactId !== undefined) {
+		clauses.push(formatFullOutputReference(options.artifactId));
+	}
+	return `[${clauses.join("; ")}]`;
+}
+
+/** Format a non-empty list of 1-indexed inclusive ranges into a read selector (with optional `raw:` prefix). */
+export function formatLineRangeSelector(ranges: readonly LineRange[], raw: boolean): string {
+	const joined = ranges
+		.map(range => (range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`))
+		.join(",");
+	return raw ? `raw:${joined}` : joined;
+}
+
+/** Whether the session or tool context can persist an output artifact for oversized ranged reads. */
+export function canPersistSelectedRangeArtifact(session: ToolSession, toolContext?: AgentToolContext): boolean {
+	return Boolean(session.allocateOutputArtifact || toolContext?.sessionManager?.saveArtifact);
+}
+
+/** Persist the complete selected output through the session artifact mechanism (`local://<id>.log`). */
+export async function persistSelectedRangeArtifact(
+	session: ToolSession,
+	text: string,
+	toolContext?: AgentToolContext,
+): Promise<string | undefined> {
+	const fromSession = await saveOutputArtifact(session, text);
+	if (fromSession) return fromSession;
+	try {
+		return await toolContext?.sessionManager?.saveArtifact(text);
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Context lines added around an explicit range read. Anchor-stale failures
  * cluster on edits whose anchors land just outside the most recent read
@@ -363,6 +451,10 @@ export interface InMemoryTextOptions {
 	programmatic?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
+	/** Model-facing path for explicit-range pagination hints (`next: read <path>:<range>`); omitted disables explicit-range pagination. */
+	explicitRangePath?: string;
+	/** Tool execution context for fallback artifact persistence. */
+	toolContext?: AgentToolContext;
 }
 
 /**
@@ -456,14 +548,97 @@ export async function buildInMemoryTextResult(
 	// Measure the range as a substring of `text` (equal to joining it) so a large range isn't
 	// copied only for `truncateHead` to keep its head. Branches that emit the whole range
 	// re-join it so the result never pins `text` through a substring.
+	const explicitRangePath =
+		!ignoreResultLimits && !options.programmatic && (offset !== undefined || limit !== undefined)
+			? options.explicitRangePath
+			: undefined;
+	const selectedLineCount = requestedEnd - requestedStart;
+	const explicitPageMaxBytes = Math.min(EXPLICIT_RANGE_MAX_BYTES, maxBytes);
+	let explicitPaginated = false;
+	let explicitTruncatedBy: "lines" | "bytes" = "lines";
+	let explicitPageEnd = endLine;
+	let explicitPageBytes = 0;
+	let explicitSelectedBytes = 0;
+	let explicitFirstLineExceedsHardCap = false;
+
+	if (explicitRangePath !== undefined && selectedLineCount > 1) {
+		const requestedSlice = allLines
+			? sliceLineRange(text, allLines, requestedStart, requestedEnd)
+			: sliceRawLineRange(text, requestedStart, requestedEnd);
+		const rawSliceBody = !allLines && requestedSlice.endsWith("\n") ? requestedSlice.slice(0, -1) : requestedSlice;
+		explicitSelectedBytes = Buffer.byteLength(rawSliceBody, "utf-8");
+		if (selectedLineCount > EXPLICIT_RANGE_MAX_LINES || explicitSelectedBytes > EXPLICIT_RANGE_MAX_BYTES) {
+			explicitPaginated = true;
+			const rawSegments = allLines ? undefined : rawSliceBody.split("\n");
+			const getLine = (index: number): string =>
+				allLines ? (allLines[index] ?? "") : (rawSegments![index - requestedStart] ?? "");
+			const collectExplicitPage = (
+				from: number,
+				leading: number,
+				allowFirstOverSoftCap: boolean,
+			): { count: number; bytes: number; stoppedBy: "lines" | "bytes"; exceedsHardCap: boolean } => {
+				const maxCount = Math.min(leading + EXPLICIT_RANGE_MAX_LINES, requestedEnd - from);
+				let count = 0;
+				let bytes = 0;
+				for (let i = 0; i < maxCount; i++) {
+					const lineBytes = Buffer.byteLength(getLine(from + i), "utf-8");
+					const sep = count > 0 ? 1 : 0;
+					if (count === 0) {
+						if (lineBytes > maxBytes) {
+							return { count: 0, bytes: 0, stoppedBy: "bytes", exceedsHardCap: true };
+						}
+						if (lineBytes > explicitPageMaxBytes) {
+							if (!allowFirstOverSoftCap) {
+								return { count: 0, bytes: 0, stoppedBy: "bytes", exceedsHardCap: false };
+							}
+							return { count: 1, bytes: lineBytes, stoppedBy: "bytes", exceedsHardCap: false };
+						}
+						count = 1;
+						bytes = lineBytes;
+						continue;
+					}
+					if (bytes + sep + lineBytes > explicitPageMaxBytes) {
+						return { count, bytes, stoppedBy: "bytes", exceedsHardCap: false };
+					}
+					count++;
+					bytes += sep + lineBytes;
+				}
+				return { count, bytes, stoppedBy: "lines", exceedsHardCap: false };
+			};
+
+			let leading = startLine < requestedStart ? requestedStart - startLine : 0;
+			let attempt = collectExplicitPage(startLine, leading, leading === 0);
+			if (leading > 0 && attempt.count <= leading) {
+				startLine = requestedStart;
+				leading = 0;
+				attempt = collectExplicitPage(startLine, 0, true);
+			}
+			if (attempt.exceedsHardCap) {
+				explicitPaginated = false;
+				explicitFirstLineExceedsHardCap = true;
+			} else {
+				explicitPageEnd = startLine + attempt.count;
+				explicitPageBytes = attempt.bytes;
+				explicitTruncatedBy = attempt.stoppedBy;
+			}
+		}
+	}
+
 	let selectedRange = allLines
-		? sliceLineRange(text, allLines, startLine, endLine)
-		: sliceRawLineRange(text, startLine, endLine);
-	let truncation = ignoreResultLimits ? noTruncResult(selectedRange) : truncateHead(selectedRange, { maxBytes });
+		? sliceLineRange(text, allLines, startLine, explicitPaginated ? explicitPageEnd : endLine)
+		: sliceRawLineRange(text, startLine, explicitPaginated ? explicitPageEnd : endLine);
+	let truncation =
+		ignoreResultLimits || explicitPaginated
+			? noTruncResult(selectedRange)
+			: truncateHead(selectedRange, { maxBytes });
+	if (explicitFirstLineExceedsHardCap) {
+		truncation = truncateHead(selectedRange, { maxBytes });
+	}
 	// The leading context line must not cost the requested start line: when the byte budget
 	// stops at or inside it, `:<start>` would widen to the same context and repeat this page.
 	// The whole text is in memory, so drop the context and page from the requested line.
 	if (
+		!explicitPaginated &&
 		allLines &&
 		startLine < requestedStart &&
 		(truncation.firstLineExceedsLimit ||
@@ -474,8 +649,9 @@ export async function buildInMemoryTextResult(
 		truncation = truncateHead(selectedRange, { maxBytes });
 	}
 	const startLineDisplay = startLine + 1;
+	const effectiveEndLine = explicitPaginated ? explicitPageEnd : endLine;
 	const joinSelectedLines = (): string =>
-		(allLines ? allLines.slice(startLine, endLine) : selectedRange.split("\n")).join("\n");
+		(allLines ? allLines.slice(startLine, effectiveEndLine) : selectedRange.split("\n")).join("\n");
 	const userLimitedLines = limit !== undefined ? endLine - startLine : undefined;
 	// Any numbered display short of the whole text shows block context around it; plain rows could not tell
 	// an off-window block boundary from the selection.
@@ -484,7 +660,7 @@ export async function buildInMemoryTextResult(
 		options.sourcePath &&
 		options.sourceStartLine === undefined &&
 		!truncation.firstLineExceedsLimit &&
-		(startLine > 0 || endLine < totalLines || truncation.truncated)
+		(startLine > 0 || effectiveEndLine < totalLines || truncation.truncated || explicitPaginated)
 	) {
 		await warmBlockContext({ path: options.sourcePath, text });
 	}
@@ -539,7 +715,70 @@ export async function buildInMemoryTextResult(
 	let outputText: string;
 	let truncationInfo: { result: TruncationResult; options: TruncationMetaInput } | undefined;
 
-	if (truncation.firstLineExceedsLimit) {
+	if (explicitPaginated && explicitRangePath !== undefined) {
+		const pageLineCount = effectiveEndLine - startLine;
+		if (!allLines) {
+			rawSeenLines = contiguousLineNumbers(startLineDisplay, pageLineCount);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, pageLineCount);
+		} else {
+			outputText = formatLineEntries(buildLineEntries(allLines, effectiveEndLine), startLineDisplay);
+		}
+		let artifactId: string | undefined;
+		if (canPersistSelectedRangeArtifact(session, options.toolContext)) {
+			const fullSelected = !allLines
+				? sliceRawLineRange(text, requestedStart, requestedEnd)
+				: (() => {
+						const artifactBody = formatTextWithMode(
+							allLines.slice(expanded.startLine, expanded.endLine).join("\n"),
+							expanded.startLine + 1 + ((options.sourceStartLine ?? 1) - 1),
+							shouldAddHashLines,
+							shouldAddLineNumbers,
+						);
+						return prependHashlineHeader(artifactBody, hashContext);
+					})();
+			artifactId = await persistSelectedRangeArtifact(session, fullSelected, options.toolContext);
+		}
+		const shownRequestedStart = requestedStart + 1;
+		const shownRequestedEnd = effectiveEndLine;
+		const nextStart = shownRequestedEnd + 1;
+		const nextRange = `${nextStart}-${requestedEnd}`;
+		const nextSelector = rawDisplay ? `raw:${nextRange}` : nextRange;
+		const paginationNotice = formatExplicitRangePaginationNotice({
+			readPath: explicitRangePath,
+			shownSpans: [{ startLine: shownRequestedStart, endLine: shownRequestedEnd }],
+			totalSelectedLines: selectedLineCount,
+			selectedRangeLabel: `${shownRequestedStart}-${requestedEnd}`,
+			nextSelector,
+			truncatedBy: explicitTruncatedBy,
+			maxBytes: explicitPageMaxBytes,
+			artifactId,
+		});
+		outputText += `\n\n${paginationNotice}`;
+		const pageTruncation: TruncationResult = {
+			content: selectedRange,
+			truncated: true,
+			truncatedBy: explicitTruncatedBy,
+			totalLines: selectedLineCount,
+			totalBytes: explicitSelectedBytes,
+			outputLines: pageLineCount,
+			outputBytes: explicitPageBytes,
+			lastLinePartial: false,
+			firstLineExceedsLimit: false,
+		};
+		details.truncation = toReadTruncationStats(pageTruncation);
+		truncationInfo = {
+			result: pageTruncation,
+			options: {
+				direction: "head",
+				startLine: startLineDisplay,
+				totalFileLines: totalLines,
+				nextOffset: nextStart,
+				maxBytes: explicitTruncatedBy === "bytes" ? explicitPageMaxBytes : undefined,
+				artifactId,
+				noticeInlined: true,
+			},
+		};
+	} else if (truncation.firstLineExceedsLimit) {
 		const firstLine = allLines ? (allLines[startLine] ?? "") : selectedRange.split("\n", 1)[0];
 		const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
 		const snippet = truncateHeadBytes(firstLine, maxBytes);
@@ -615,7 +854,7 @@ export async function buildInMemoryTextResult(
 	if (
 		!ignoreResultLimits &&
 		!truncation.firstLineExceedsLimit &&
-		Buffer.byteLength(outputText, "utf-8") <= resolveInlineByteCapBudget(session.settings)
+		(explicitPaginated || Buffer.byteLength(outputText, "utf-8") <= resolveInlineByteCapBudget(session.settings))
 	) {
 		resultBuilder.pagedSource();
 	}
@@ -678,23 +917,109 @@ export async function buildInMemoryMultiRangeResult(
 		}
 	}
 
+	const explicitRangePath = !options.programmatic ? options.explicitRangePath : undefined;
+	let renderedSpans = visibleSpans;
+	let renderedRawParts = rawParts;
+	let explicitPaginated = false;
+	let explicitRemainingRanges: LineRange[] = [];
+	let explicitTruncatedBy: "lines" | "bytes" = "lines";
+	let explicitPageLines = 0;
+	let explicitPageBytes = 0;
+	let explicitTotalSelectedLines = 0;
+	let explicitTotalSelectedBytes = 0;
+	const spillThreshold = resolveArtifactSpillThreshold(session.settings);
+	const pageMaxBytes = Math.min(EXPLICIT_RANGE_MAX_BYTES, DEFAULT_MAX_BYTES, spillThreshold);
+
+	if (explicitRangePath !== undefined && visibleSpans.length > 0) {
+		const spanLines = (span: { startLine: number; endLine: number }, index: number): string[] => {
+			if (allLines) return allLines.slice(span.startLine - 1, span.endLine);
+			const part = rawParts[index] ?? "";
+			return (part.endsWith("\n") ? part.slice(0, -1) : part).split("\n");
+		};
+		for (let i = 0; i < visibleSpans.length; i++) {
+			const lines = spanLines(visibleSpans[i], i);
+			for (const line of lines) {
+				explicitTotalSelectedBytes += (explicitTotalSelectedLines > 0 ? 1 : 0) + Buffer.byteLength(line, "utf-8");
+				explicitTotalSelectedLines++;
+			}
+		}
+		if (
+			explicitTotalSelectedLines > 1 &&
+			(explicitTotalSelectedLines > EXPLICIT_RANGE_MAX_LINES || explicitTotalSelectedBytes > pageMaxBytes)
+		) {
+			explicitPaginated = true;
+			const pageSpans: Array<{ startLine: number; endLine: number }> = [];
+			const pageRawParts: string[] = [];
+			for (let i = 0; i < visibleSpans.length; i++) {
+				const span = visibleSpans[i];
+				const lines = spanLines(span, i);
+				let taken = 0;
+				let stoppedBy: "lines" | "bytes" | undefined;
+				for (let j = 0; j < lines.length; j++) {
+					if (explicitPageLines >= EXPLICIT_RANGE_MAX_LINES) {
+						stoppedBy = "lines";
+						break;
+					}
+					const lineBytes = Buffer.byteLength(lines[j] ?? "", "utf-8");
+					const sep = explicitPageLines > 0 ? 1 : 0;
+					if (explicitPageLines > 0 && explicitPageBytes + sep + lineBytes > pageMaxBytes) {
+						stoppedBy = "bytes";
+						break;
+					}
+					taken++;
+					explicitPageLines++;
+					explicitPageBytes += sep + lineBytes;
+					if (explicitPageLines === 1 && lineBytes > pageMaxBytes) {
+						stoppedBy = "bytes";
+						break;
+					}
+				}
+				if (taken > 0) {
+					const endLine = span.startLine + taken - 1;
+					pageSpans.push({ startLine: span.startLine, endLine });
+					if (!allLines) {
+						pageRawParts.push(
+							sliceRawLineRange(text, span.startLine - 1, endLine)
+								.split("\n")
+								.join("\n"),
+						);
+					}
+				}
+				if (taken < lines.length) {
+					explicitTruncatedBy = stoppedBy ?? "lines";
+					explicitRemainingRanges = [
+						{ startLine: span.startLine + taken, endLine: span.endLine },
+						...visibleSpans.slice(i + 1),
+					];
+					break;
+				}
+			}
+			if (explicitRemainingRanges.length > 0) {
+				renderedSpans = pageSpans;
+				renderedRawParts = pageRawParts;
+			} else {
+				explicitPaginated = false;
+			}
+		}
+	}
+
 	let outputText = "";
 	if (!allLines) {
 		// Each part carries its own terminator, so the parts concatenate to the selected bytes.
-		outputText = rawParts.join("");
-	} else if (visibleSpans.length > 0) {
+		outputText = renderedRawParts.join("");
+	} else if (renderedSpans.length > 0) {
 		if (
 			displayMode.lineNumbers &&
 			options.sourcePath &&
 			options.sourceStartLine === undefined &&
-			!spansCoverEveryLine(visibleSpans, totalLines)
+			!spansCoverEveryLine(renderedSpans, totalLines)
 		) {
 			await warmBlockContext({ path: options.sourcePath, text });
 		}
 		const entries = offsetLineEntries(
 			buildLineEntriesWithBlockContext(
 				allLines,
-				visibleSpans,
+				renderedSpans,
 				{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
 				{ blockContext: displayMode.lineNumbers },
 			),
@@ -729,15 +1054,69 @@ export async function buildInMemoryMultiRangeResult(
 			options.programmatic,
 		);
 	}
+	if (explicitPaginated && explicitRangePath !== undefined && explicitRemainingRanges.length > 0) {
+		let artifactId: string | undefined;
+		if (canPersistSelectedRangeArtifact(session, options.toolContext)) {
+			const fullSelected = !allLines
+				? rawParts.join("")
+				: (() => {
+						const fullEntries = offsetLineEntries(
+							buildLineEntriesWithBlockContext(
+								allLines,
+								visibleSpans,
+								{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
+								{ blockContext: displayMode.lineNumbers },
+							),
+							(options.sourceStartLine ?? 1) - 1,
+						);
+						const formatted = formatLineEntriesWithMode(fullEntries, shouldAddHashLines, shouldAddLineNumbers);
+						return prependHashlineHeader(formatted, hashContext);
+					})();
+			artifactId = await persistSelectedRangeArtifact(session, fullSelected, options.toolContext);
+		}
+		const paginationNotice = formatExplicitRangePaginationNotice({
+			readPath: explicitRangePath,
+			shownSpans: renderedSpans,
+			totalSelectedLines: explicitTotalSelectedLines,
+			selectedRangeLabel: formatLineRangeSelector(visibleSpans, false),
+			nextSelector: formatLineRangeSelector(explicitRemainingRanges, options.raw === true),
+			truncatedBy: explicitTruncatedBy,
+			maxBytes: pageMaxBytes,
+			artifactId,
+		});
+		outputText = outputText ? `${outputText}\n\n${paginationNotice}` : paginationNotice;
+		const pageTruncation: TruncationResult = {
+			content: outputText,
+			truncated: true,
+			truncatedBy: explicitTruncatedBy,
+			totalLines: explicitTotalSelectedLines,
+			totalBytes: explicitTotalSelectedBytes,
+			outputLines: explicitPageLines,
+			outputBytes: explicitPageBytes,
+			lastLinePartial: false,
+			firstLineExceedsLimit: false,
+		};
+		details.truncation = toReadTruncationStats(pageTruncation);
+		resultBuilder.pagedSource();
+		resultBuilder.truncation(pageTruncation, {
+			direction: "head",
+			startLine: renderedSpans[0]?.startLine ?? 1,
+			totalFileLines: totalLines,
+			nextOffset: explicitRemainingRanges[0]?.startLine,
+			maxBytes: explicitTruncatedBy === "bytes" ? pageMaxBytes : undefined,
+			artifactId,
+			noticeInlined: true,
+		});
+	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
-	if (options.raw === true && options.sourcePath && options.immutable !== true && visibleSpans.length > 0) {
+	if (options.raw === true && options.sourcePath && options.immutable !== true && renderedSpans.length > 0) {
 		recordInMemorySeenLines(
 			session,
 			options.sourcePath,
 			text,
-			lineNumbersFromSpans(visibleSpans),
+			lineNumbersFromSpans(renderedSpans),
 			options.sourceStartLine,
 		);
 	}

@@ -63,7 +63,7 @@ describe("read truncation metadata", () => {
 		const lines = Array.from({ length: 100 }, (_, index) => `${String(index).padStart(4, "0")}${"x".repeat(1020)}`);
 		await Bun.write(path.join(root, "bytes.txt"), lines.join("\n"));
 
-		const result = persistedResult(await tool.execute("local-bytes", { path: "bytes.txt:raw:1-100" }));
+		const result = persistedResult(await tool.execute("local-bytes", { path: "bytes.txt:raw" }));
 		const expectedBody = `${lines.slice(0, 49).join("\n")}\n`;
 		expect(textOutput(result)).toBe(expectedBody);
 		expect(result.details?.displayContent?.text).toBe(expectedBody);
@@ -81,6 +81,17 @@ describe("read truncation metadata", () => {
 		if (!meta) throw new Error("Expected continuation metadata");
 		expect(meta).toMatchObject({ shownRange: { start: 1, end: 49 }, nextOffset: 50 });
 		expect(formatTruncationMetaNotice(meta)).toContain("Use :50- to continue");
+
+		// Explicit raw ranges over the 6 KiB inline budget paginate cleanly without duplicating truncation content.
+		const ranged = persistedResult(await tool.execute("local-bytes-ranged", { path: "bytes.txt:raw:1-100" }));
+		const expectedRangedBody = `${lines.slice(0, 5).join("\n")}\n`;
+		expect(ranged.details?.displayContent?.text).toBe(expectedRangedBody);
+		expect(textOutput(ranged)).toContain("Showing lines 1-5 of 100 (6.0KB limit); next: read bytes.txt:raw:6-100");
+		expect(ranged.details?.meta?.truncation).toMatchObject({
+			shownRange: { start: 1, end: 5 },
+			nextOffset: 6,
+			noticeInlined: true,
+		});
 	});
 
 	it("does not turn an oversized local first line into an editable partial hashline", async () => {
