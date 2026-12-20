@@ -483,8 +483,16 @@ export class AgyHost implements ProviderSessionState {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
-				// Native session/fork reads the source store from the process's own account directory.
-				if (checkpointState === "tip" && from === this.#geminiDir && this.#process?.supportsFork) {
+				// An owned store already at its recorded tip reloads in place to keep the provider's prompt
+				// cache warm; unowned tips prefer native session/fork; rewinds and cross-account restores
+				// copy-on-fork via SQLite.
+				if (
+					checkpointState === "tip" &&
+					from === this.#geminiDir &&
+					this.#ownedConversations.get(plan.conversationId) === this.#geminiDir
+				) {
+					loadId = plan.conversationId;
+				} else if (checkpointState === "tip" && from === this.#geminiDir && this.#process?.supportsFork) {
 					nativeForkId = plan.conversationId;
 				} else if (from && checkpointState) {
 					try {
@@ -626,7 +634,16 @@ export class AgyHost implements ProviderSessionState {
 		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
+		this.#recorded = undefined;
 		this.#unreportedUsage = undefined;
+	}
+
+	/**
+	 * Return this closed host for an in-process warm revive while it still owns on-disk
+	 * conversations, so reloading an owned tip checkpoint stays in place instead of forking.
+	 */
+	retainClosedForRevive(): ProviderSessionState | undefined {
+		return this.#ownedConversations.size > 0 && !this.#process && !this.hasPendingTurn ? this : undefined;
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */

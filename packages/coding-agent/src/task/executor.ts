@@ -11,7 +11,15 @@ import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessageEvent,
+	Model,
+	ProviderSessionState,
+	ServiceTierByFamily,
+	ToolCall,
+	Usage,
+} from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -5194,6 +5202,8 @@ interface WarmReviveCapture {
 	 */
 	pendingCacheCandidate: string | undefined;
 	skillVisibility?: SkillVisibilitySnapshot;
+	/** Dormant provider session handles carried across park -> warm revive (e.g. closed AgyHost ownership). */
+	providerSessionState?: Map<string, ProviderSessionState>;
 }
 
 /** Keeps `capture.pendingCacheCandidate` current with `session`'s manager stash until it is disposed. */
@@ -5211,6 +5221,13 @@ function trackSubagentPendingCandidate(session: AgentSession, capture: WarmReviv
 function trackSubagentSkillVisibility(session: AgentSession, capture: WarmReviveCapture): void {
 	session.addDisposer(() => {
 		capture.skillVisibility = session.snapshotSkillVisibility();
+	});
+}
+
+/** Keeps dormant provider handles captured on park/dispose for the next warm revive. */
+function trackSubagentProviderSessionState(session: AgentSession, capture: WarmReviveCapture): void {
+	session.setRetainedProviderSessionsSink(retained => {
+		capture.providerSessionState = retained;
 	});
 }
 
@@ -5419,6 +5436,11 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		} finally {
 			capture.spec.prompt.reviving = false;
 		}
+		if (capture.providerSessionState) {
+			revived.restoreRetainedProviderSessions(capture.providerSessionState);
+			capture.providerSessionState = undefined;
+		}
+		trackSubagentProviderSessionState(revived, capture);
 		AgentRegistry.global().syncSessionStatus(id, revived);
 		attachIrcWakeTurnMonitor(revived, capture.wake);
 		return revived;
@@ -6338,6 +6360,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				trackSubagentPendingCandidate(session, reviveCapture);
 				trackSubagentIrcRoster(session, sessionSpec.prompt);
 				trackSubagentSkillVisibility(session, reviveCapture);
+				trackSubagentProviderSessionState(session, reviveCapture);
 				reviveSession = createWarmSubagentReviver(reviveCapture);
 			}
 

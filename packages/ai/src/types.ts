@@ -484,6 +484,11 @@ export interface ProviderSessionState {
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
+	/**
+	 * Return a dormant, resource-free continuation handle to restore if the owning session
+	 * is warm-revived after parking. Invoked only immediately after `close()`.
+	 */
+	retainClosedForRevive?(): ProviderSessionState | undefined;
 }
 
 /**
