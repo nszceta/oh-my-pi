@@ -393,6 +393,14 @@ const GENERATION_NAN_PATTERN = /floating[ _-]?point nan\b.*\bdetected in generat
 // request-validation 400s stay terminal; the retry budget bounds a truly bad
 // payload to maxRetries attempts before it surfaces anyway.
 export const ALIYUN_MM_GATEWAY_PATTERN = /provided url does not appear to be valid|download multimodal file timed out/i;
+// Antigravity CLI's upstream (`daily-cloudcode-pa`) intermittently fails active
+// sessions with a ~10s server-side `NOT_FOUND (code 404): Requested entity was
+// not found.` on `streamGenerateContent`, across both fresh and live
+// conversations on advertised models. Scoped strictly to `antigravity-acp` and
+// the `Antigravity CLI request failed:` envelope so genuine 404s elsewhere stay
+// terminal; bounded by the normal retry cap.
+export const ANTIGRAVITY_CLI_TRANSIENT_NOT_FOUND_PATTERN =
+	/\bAntigravity CLI request failed:[^\n]*\bNOT_FOUND\s*\(code 404\):\s*Requested entity was not found\b/i;
 // Anthropic strict-tool grammar too large / schema too complex (400 invalid_request_error).
 // Feature-gated deployments (Azure Foundry, Baseten, …) reject `strict: true`
 // tools outright when the hosted model lacks structured outputs, e.g.
@@ -837,6 +845,16 @@ function classifyText(
 		// Same shape for Aliyun's multimodal gateway: a flaky 400 on valid inline
 		// images — replay succeeds (see the pattern's rationale).
 		if (statusClean === 400 && ALIYUN_MM_GATEWAY_PATTERN.test(cleanMessage)) kinds |= Flag.Transient;
+		// Antigravity CLI's upstream (`daily-cloudcode-pa`) intermittently fails
+		// active sessions with a ~10s server-side 404 NOT_FOUND on valid advertised
+		// models — replay succeeds (see the pattern's rationale).
+		if (
+			(api === undefined || api === "antigravity-acp") &&
+			(statusClean === undefined || statusClean === 404) &&
+			ANTIGRAVITY_CLI_TRANSIENT_NOT_FOUND_PATTERN.test(cleanMessage)
+		) {
+			kinds |= Flag.Transient;
+		}
 		if (matchesStrictToolsRejection(cleanMessage, statusClean)) kinds |= Flag.Grammar;
 		if (matchesFastModeUnsupported(cleanMessage, statusClean)) kinds |= Flag.FastModeUnsupported;
 		if (matchesCacheControlRejection(cleanMessage, statusClean)) kinds |= Flag.CacheControlUnsupported;

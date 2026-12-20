@@ -101,6 +101,38 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
 	});
 
+	it("resumes a parked native antigravity-acp turn when a tool_call hook rewrites tool arguments in place, but reseeds if tool identity changes", () => {
+		const call = { type: "toolCall" as const, id: "agy_1", name: "bash", arguments: { command: "kata show bc98" } };
+		const nativeStep = assistantMessage([{ type: "thinking", thinking: "inspect issue" }, call], {
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+		});
+		const messages = [user("check bc98"), nativeStep];
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: call.id };
+		const result = toolResultMessage(call.id, "OK show bc98", { toolName: "bash" });
+
+		// Tool hook rewrites `toolCall.arguments` in place (e.g. kata-omp injecting env/flags).
+		const rewrittenArgs = assistantMessage(
+			[
+				{ type: "thinking", thinking: "inspect issue" },
+				{ ...call, arguments: { command: "env KATA_AUTHOR='adam' kata --teammate 'sub' show bc98" } },
+			],
+			{ api: "antigravity-acp", provider: "antigravity-cli" },
+		);
+		expect(planTurn([messages[0], rewrittenArgs, result], ledger)).toEqual({
+			kind: "resume",
+			toolResult: result,
+			input: [],
+		});
+
+		// Changing the tool's name or id must still reseed.
+		const renamedTool = assistantMessage([{ ...call, name: "read" }], {
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+		});
+		expect(planTurn([messages[0], renamedTool, result], ledger).kind).toBe("fresh");
+	});
+
 	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
 		const reminder = { type: "text" as const, text: "<system-reminder>Today: 2026-12-05</system-reminder>" };
 		const messages: Message[] = [
