@@ -214,6 +214,46 @@ describe("system prompt templates", () => {
 		expect(second.text).not.toContain("command docs v1");
 	});
 
+	it("does not duplicate contextFiles in project-context when a custom template already renders them", async () => {
+		using tempDir = TempDir.createSync("omp-system-prompt-template-dedupe-context-");
+		const agentsPath = tempDir.join("AGENTS.md");
+		const uniqueRule = "UNIQUE_AGENTS_MD_BODY_MARKER";
+		const contextFiles = [{ path: agentsPath, content: uniqueRule }];
+
+		const withContextTemplate = [
+			"Custom policy",
+			"{% if contextFiles %}",
+			"{% for contextFile in contextFiles %}",
+			'<file path="{{ contextFile.path }}">',
+			"{{ contextFile.content }}",
+			"</file>",
+			"{% endfor %}",
+			"{% endif %}",
+		].join("\n");
+		const renderedWithContext = await render(tempDir.path(), {
+			systemPromptTemplate: withContextTemplate,
+			contextFiles,
+		});
+		expect(renderedWithContext.text.split(uniqueRule)).toHaveLength(2);
+		expect(renderedWithContext.text).not.toContain("<repo-rules>");
+		const tracked = renderedWithContext.sources?.sources.filter(source => source.kind === "instruction-files");
+		expect(tracked).toHaveLength(1);
+		expect(tracked?.[0]?.block).toBe(0);
+
+		const pathOnlyTemplate = [
+			"Custom policy",
+			"{% for contextFile in contextFiles %}",
+			"- {{ contextFile.path }}",
+			"{% endfor %}",
+		].join("\n");
+		const renderedPathOnly = await render(tempDir.path(), {
+			systemPromptTemplate: pathOnlyTemplate,
+			contextFiles,
+		});
+		expect(renderedPathOnly.text).toContain("<repo-rules>");
+		expect(renderedPathOnly.text).toContain(uniqueRule);
+	});
+
 	it("claims the tool command catalog when a template renders the docs", async () => {
 		using tempDir = TempDir.createSync("omp-system-prompt-template-tool-command-");
 		const result = await render(tempDir.path(), {

@@ -128,6 +128,29 @@ describe("eval tool description", () => {
 		}
 	});
 
+	it("keeps small MCP tool lists inline and compacts large MCP lists into a cache-stable note", () => {
+		const smallMcp = Array.from({ length: 8 }, (_, index) => `mcp__svc_tool_${index}`);
+		const smallDesc = getEvalToolDescription({ toolNames: ["read", "bash", ...smallMcp] });
+		expect(smallDesc).toContain(`Session tool names: read, bash, ${smallMcp.join(", ")}.`);
+		expect(smallDesc).not.toContain("plus enabled `mcp__*` tools");
+
+		const nineMcp = [...smallMcp, "mcp__svc_tool_8"];
+		const hugeMcp = Array.from({ length: 200 }, (_, index) => `mcp__ida_long_operation_name_${index}`);
+		const nineDesc = getEvalToolDescription({ toolNames: ["read", "bash", ...nineMcp] });
+		const hugeDesc = getEvalToolDescription({ toolNames: ["read", "bash", ...hugeMcp] });
+		expect(nineDesc).toContain(
+			"Session tool names: read, bash; plus enabled `mcp__*` tools (call by their `mcp__<server>_<tool>` name).",
+		);
+		expect(nineDesc).not.toContain("mcp__svc_tool_0");
+		expect(hugeDesc).toBe(nineDesc);
+
+		const mcpOnlyDesc = getEvalToolDescription({ toolNames: nineMcp });
+		expect(mcpOnlyDesc).toContain(
+			"Session tool names: enabled `mcp__*` tools (call by their `mcp__<server>_<tool>` name).",
+		);
+		expect(mcpOnlyDesc).not.toContain("; plus ");
+	});
+
 	it("renders helper syntax only for available runtimes", () => {
 		const jsOnly = getEvalDocTopics({ py: false, js: true });
 		expect(jsOnly.helpers).toContain("%bun add");
