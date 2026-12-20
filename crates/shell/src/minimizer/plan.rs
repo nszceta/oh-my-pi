@@ -62,10 +62,14 @@ pub struct ChainSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPlan {
 	/// Exactly one simple command. `program` is the leading word (without
-	/// arguments), verbatim from the source.
+	/// arguments), verbatim from the source, and `command` is the pipeline span
+	/// verbatim (with any trivial redirection-free top-level `{ … }` grouping
+	/// unwrapped so `detect::detect` sees the inner command).
 	Single {
 		/// Leading command word as written.
 		program: String,
+		/// Inner simple pipeline verbatim from the source.
+		command: String,
 	},
 	/// The command contains at least one `|` pipeline. We intentionally do
 	/// NOT identify upstream / downstream programs here — any pipe defeats
@@ -118,11 +122,43 @@ const fn is_async(sep: Sep) -> bool {
 
 fn classify(program: &Program, src: &str) -> CommandPlan {
 	// Separator-separated top-level items across all complete commands.
-	let items: Vec<ListItem<'_>> = program
+	let mut items: Vec<ListItem<'_>> = program
 		.commands
 		.iter()
 		.flat_map(|complete| complete.list().items())
 		.collect();
+
+	// Unwrap any trivial top-level redirection-free `{ … }` brace group.
+	// In bash a bare brace group runs in the current shell with identical
+	// semantics to its body (no subshell, no fd rewiring, no outer precedence
+	// operators). Callers such as `antigravity-cli` wrap Cwd-scoped commands in
+	// `cd '<dir>' && {\n<cmd>\n}`; once `bash` hoists the leading `cd`, the
+	// shell receives `{\n<cmd>\n}`. Unwrapping it here lets the minimizer
+	// classify the real inner command/chain instead of bypassing every filter.
+	while let [item] = items.as_slice() {
+		if is_async(item.sep()) || item.and_or().rest().len() != 0 {
+			break;
+		}
+		let pipeline = item.and_or().first();
+		if pipeline.bang() || pipeline.time().is_some() {
+			break;
+		}
+		let stages = pipeline.stages();
+		if stages.len() != 1 {
+			break;
+		}
+		let Some(stage) = stages.first() else {
+			break;
+		};
+		if !stage.redirs().is_empty() {
+			break;
+		}
+		let CommandKind::Brace(body) = stage.kind() else {
+			break;
+		};
+		let next_items: Vec<ListItem<'_>> = body.items().into_iter().collect();
+		items = next_items;
+	}
 
 	if let Some(chain) = classify_chain(&items, src) {
 		return chain;
@@ -327,7 +363,11 @@ fn classify_pipeline(pipeline: Pipeline<'_>, src: &str) -> Option<CommandPlan> {
 			if program.trim().is_empty() {
 				return None;
 			}
-			Some(CommandPlan::Single { program: program.to_owned() })
+			let command = span_text(src, pipeline.span())?;
+			if command.trim().is_empty() {
+				return None;
+			}
+			Some(CommandPlan::Single { program: program.to_owned(), command: command.to_owned() })
 		},
 		// Compound shell syntax (if / for / while / subshell / { ... }) is
 		// not something the minimizer should touch.
@@ -355,7 +395,7 @@ mod tests {
 
 	fn program_of(plan: CommandPlan) -> Option<String> {
 		match plan {
-			CommandPlan::Single { program } => Some(program),
+			CommandPlan::Single { program, .. } => Some(program),
 			_ => None,
 		}
 	}
@@ -555,10 +595,41 @@ mod tests {
 		assert_eq!(analyze("git status | cat"), CommandPlan::Piped);
 		assert_eq!(analyze("sleep 1 &"), CommandPlan::Compound);
 		assert_eq!(analyze("(cd foo && make)"), CommandPlan::Compound);
-		assert_eq!(analyze("{ echo hi; }"), CommandPlan::Compound);
+		assert_eq!(analyze("{ echo hi; } >/dev/null"), CommandPlan::Compound);
+		assert_eq!(analyze("{ echo a; } && { echo b; }"), CommandPlan::Compound);
+		assert_eq!(analyze("{ echo hi; } | cat"), CommandPlan::Piped);
+		assert_eq!(analyze("! { echo hi; }"), CommandPlan::Compound);
+		assert_eq!(analyze("time { echo hi; }"), CommandPlan::Compound);
+		assert_eq!(analyze("{ echo hi; } &"), CommandPlan::Compound);
 		assert_eq!(analyze("f() { echo hi; }"), CommandPlan::Compound);
 		assert_eq!(analyze("[[ -f foo ]]"), CommandPlan::Compound);
 		assert_eq!(analyze("a && && b"), CommandPlan::Unsupported);
+	}
+
+	#[test]
+	fn unwraps_top_level_redirection_free_brace_groups() {
+		let single = analyze("{\ncargo test --lib\n}");
+		assert_eq!(single, CommandPlan::Single {
+			program: "cargo".to_string(),
+			command: "cargo test --lib".to_string(),
+		});
+
+		let chain_src = "{\nrustfmt --edition 2021 --check src/lib.rs && cargo test --lib\n}";
+		let segments = chain_of(analyze(chain_src)).expect("expected Chain inside brace group");
+		assert_eq!(segments.len(), 2);
+		assert_eq!(segments[0].command, "rustfmt --edition 2021 --check src/lib.rs");
+		assert_eq!(segments[0].program, "rustfmt");
+		assert_eq!(segments[1].command, "cargo test --lib");
+		assert_eq!(segments[1].program, "cargo");
+		for segment in &segments {
+			let start = segment.source_at as usize;
+			let end = start + segment.source_len as usize;
+			assert_eq!(&chain_src[start..end], segment.command);
+		}
+
+		// Inner compound/piped shapes inside a brace group remain opaque.
+		assert_eq!(analyze("{\ncargo test || true\n}"), CommandPlan::Compound);
+		assert_eq!(analyze("{\ngit diff | head -20\n}"), CommandPlan::Piped);
 	}
 
 	#[test]

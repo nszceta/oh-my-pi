@@ -34,8 +34,8 @@ pub enum MinimizerMode {
 #[must_use]
 pub fn mode_for(command: &str, config: &MinimizerConfig) -> MinimizerMode {
 	match plan::analyze(command) {
-		plan::CommandPlan::Single { .. } => {
-			let Some(identity) = detect::detect(command) else {
+		plan::CommandPlan::Single { command: single_command, .. } => {
+			let Some(identity) = detect::detect(&single_command) else {
 				return MinimizerMode::None;
 			};
 			if identity_has_filter(&identity, config) {
@@ -101,8 +101,8 @@ pub fn apply(
 	// can only segment them when the shell executes each piece separately.
 	// Pipes can feed downstream parsers (awk, jq, rg, …), so rewriting their
 	// combined output is a correctness bug.
-	match plan::analyze(command) {
-		plan::CommandPlan::Single { .. } => {},
+	let single_command = match plan::analyze(command) {
+		plan::CommandPlan::Single { command: single_command, .. } => single_command,
 		plan::CommandPlan::Chain { segments } => {
 			return apply_chain(command, &segments, captured, exit_code, config);
 		},
@@ -115,13 +115,13 @@ pub fn apply(
 		plan::CommandPlan::Unsupported => {
 			return MinimizerOutput::passthrough(captured).labeled("parse-error");
 		},
-	}
+	};
 
-	let Some(identity) = detect::detect(command) else {
-		record_unknown_command(command);
+	let Some(identity) = detect::detect(&single_command) else {
+		record_unknown_command(&single_command);
 		return MinimizerOutput::passthrough(captured).labeled("unknown");
 	};
-	apply_identity(&identity, command, captured, exit_code, config)
+	apply_identity(&identity, &single_command, captured, exit_code, config)
 }
 
 /// Apply the whole-buffer dispatch path for a `Chain { segments }` plan.
@@ -1024,6 +1024,31 @@ strip_lines_matching = [".*"]
 		assert_eq!(mode_for("git status | cat", &cfg), MinimizerMode::None);
 		assert_eq!(mode_for("sleep 1 &", &cfg), MinimizerMode::None);
 		assert_eq!(mode_for("(cd foo && make)", &cfg), MinimizerMode::None);
+		assert_eq!(mode_for("{ cargo test --lib; } >/dev/null", &cfg), MinimizerMode::None);
+		assert_eq!(mode_for("{\ncargo test --lib\n}", &cfg), MinimizerMode::WholeCommand);
+		assert_eq!(
+			mode_for("{\nrustfmt --edition 2021 --check src/lib.rs && cargo test --lib\n}", &cfg),
+			MinimizerMode::SegmentedChain
+		);
+	}
+
+	#[test]
+	fn brace_wrapped_single_command_minimizes_inner_filter() {
+		let cfg = MinimizerConfig { enabled: true, ..Default::default() };
+		let mut rustfmt_diff = String::new();
+		for i in 0..20 {
+			rustfmt_diff.push_str(&format!("Diff in /repo/src/file_{i}.rs:10:\n"));
+			for _ in 0..4 {
+				rustfmt_diff.push_str("-    old_line();\n+    new_line();\n");
+			}
+		}
+		let cmd = "{\nrustfmt --edition 2021 --check src/lib.rs\n}";
+		assert_eq!(mode_for(cmd, &cfg), MinimizerMode::WholeCommand);
+		let out = apply(cmd, &rustfmt_diff, 1, &cfg);
+		assert!(out.changed, "expected brace-wrapped rustfmt --check to be minimized");
+		assert_eq!(out.filter, "rustfmt");
+		assert!(out.text.contains("20 files need formatting:"));
+		assert!(!out.text.contains("old_line"));
 	}
 
 	#[test]
