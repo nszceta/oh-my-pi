@@ -8,8 +8,12 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type CompletionProbeOptions, startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	type CompletionProbeOptions,
+	isCompletionProbeEnabled,
+	startCompletionProbe,
+} from "@oh-my-pi/pi-coding-agent/task/completion-probe";
+import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { mkdir } from "node:fs/promises";
 
@@ -56,10 +60,10 @@ describe("completion probe cost persistence", () => {
 		return flushMicrotasks();
 	}
 
-	function createSession(sessionManager: SessionManager) {
+	function createSession(sessionManager: SessionManager, model: Model = target) {
 		const agent = new Agent({
 			initialState: {
-				model: target,
+				model,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: sessionManager.buildSessionContext().messages,
@@ -350,6 +354,109 @@ describe("completion probe cost persistence", () => {
 		} finally {
 			await reopened?.close();
 			await original.close();
+		}
+	});
+
+	it("skips scheduling and running completion probes for antigravity-acp sessions", async () => {
+		const acpModel: Model = {
+			...target,
+			id: "gemini-4-neon",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+		};
+		const savedInteractive = setInteractiveHost(true);
+		try {
+			const enabledSettings = Settings.isolated({ "task.completionProbe": true });
+			const disabledSettings = Settings.isolated({ "task.completionProbe": false });
+			expect(isCompletionProbeEnabled(enabledSettings, 0, acpModel)).toBe(false);
+			expect(isCompletionProbeEnabled(enabledSettings, 0, target)).toBe(true);
+			expect(isCompletionProbeEnabled(disabledSettings, 0, target)).toBe(false);
+			expect(isCompletionProbeEnabled(enabledSettings, 1, target)).toBe(false);
+			setInteractiveHost(false);
+			expect(isCompletionProbeEnabled(enabledSettings, 0, target)).toBe(false);
+		} finally {
+			setInteractiveHost(savedInteractive);
+		}
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "Long subagent task", timestamp: 1 });
+		const session = createSession(sessionManager, acpModel);
+		const controller = new AbortController();
+		const estimates: Array<{ percent: number; cost: number }> = [];
+		const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
+			const msg = assistant(acpModel, 0.2, '{"pct": 50, "stage": "running"}');
+			options.onUsage?.(msg);
+			return { replyText: '{"pct": 50, "stage": "running"}', assistantMessage: msg, messages: [msg] };
+		});
+		vi.useFakeTimers();
+		try {
+			startCompletionProbe({
+				session: () => session,
+				signal: controller.signal,
+				onEstimate: ({ percent }, cost) => estimates.push({ percent, cost }),
+			});
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(2 * 60_000 + 1_000);
+			await flushMicrotasks();
+
+			expect(probeRequest).not.toHaveBeenCalled();
+			expect(estimates).toEqual([]);
+			const probeUsage = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_usage" && entry.purpose === "task-completion-probe");
+			expect(probeUsage).toHaveLength(0);
+		} finally {
+			controller.abort();
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			session.agent.state.isStreaming = false;
+			await session.dispose();
+			await sessionManager.close();
+		}
+	});
+
+	it("skips the probe tick when a session switches to antigravity-acp before the probe fires", async () => {
+		const acpModel: Model = {
+			...target,
+			id: "gemini-4-neon",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+		};
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "Fallback subagent task", timestamp: 1 });
+		const session = createSession(sessionManager, target);
+		const controller = new AbortController();
+		const estimates: Array<{ percent: number; cost: number }> = [];
+		const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
+			const msg = assistant(acpModel, 0.2, '{"pct": 50, "stage": "running"}');
+			options.onUsage?.(msg);
+			return { replyText: '{"pct": 50, "stage": "running"}', assistantMessage: msg, messages: [msg] };
+		});
+		vi.useFakeTimers();
+		try {
+			startCompletionProbe({
+				session: () => session,
+				signal: controller.signal,
+				onEstimate: ({ percent }, cost) => estimates.push({ percent, cost }),
+			});
+			expect(vi.getTimerCount()).toBe(1);
+			// Simulate mid-run fallback/override onto an antigravity-acp model before the first tick fires.
+			session.agent.state.model = acpModel;
+			vi.advanceTimersByTime(2 * 60_000 + 1_000);
+			await flushMicrotasks();
+
+			expect(probeRequest).not.toHaveBeenCalled();
+			expect(estimates).toEqual([]);
+			const probeUsage = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_usage" && entry.purpose === "task-completion-probe");
+			expect(probeUsage).toHaveLength(0);
+		} finally {
+			controller.abort();
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			session.agent.state.isStreaming = false;
+			await session.dispose();
+			await sessionManager.close();
 		}
 	});
 });

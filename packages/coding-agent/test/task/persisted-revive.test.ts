@@ -53,7 +53,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -586,6 +586,42 @@ describe("persisted subagent revival", () => {
 		stubCreate();
 		await revivePersisted({ agent: "scout" });
 		expect(budget).toBe(100);
+	});
+
+	it("disables completionProbe on cold-revived antigravity-acp subagents while keeping non-ACP probes enabled", async () => {
+		const acpModel = buildModel({
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			reasoning: true,
+			baseUrl: "https://example.invalid",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 16_384,
+		});
+		const standardModel = mockModel("claude-sonnet-4-5");
+		const savedInteractive = setInteractiveHost(true);
+		try {
+			const observed: Array<boolean | undefined> = [];
+			vi.spyOn(executorModule, "attachIrcWakeTurnMonitor").mockImplementation((_session, options) => {
+				observed.push(options.completionProbe);
+			});
+
+			stubCreate(() => ({ model: acpModel }));
+			await revivePersisted({}, { settings: Settings.isolated({ "task.completionProbe": true }) });
+
+			stubCreate(() => ({ model: standardModel }));
+			await revivePersisted({}, { settings: Settings.isolated({ "task.completionProbe": true }) });
+
+			stubCreate(() => ({ model: standardModel }));
+			await revivePersisted({}, { settings: Settings.isolated({ "task.completionProbe": false }) });
+
+			expect(observed).toEqual([false, true, false]);
+		} finally {
+			setInteractiveHost(savedInteractive);
+		}
 	});
 
 	it("restores the live account pool for the persisted agent name, so a revived agent stays restricted", async () => {
