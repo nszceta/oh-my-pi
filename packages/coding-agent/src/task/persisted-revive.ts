@@ -620,7 +620,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	attachIrcWakeTurnMonitor(session, {
 		id: ref.id,
 		agent: persistedAgentDefinition(ref.displayName, init),
-		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1),
+		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1, session.model),
 		...softRequestBudgetFor(persistedAgentName(ref.displayName, init), spec.settings),
 		eventBus: spec.eventBus,
 		subagentEventBus: spec.subagentEventBus,

@@ -143,7 +143,7 @@ import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import type { WorkspaceTree } from "../workspace-tree";
-import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
+import { isCompletionProbeEnabled, isCompletionProbeSupportedForModel, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -2274,7 +2274,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				yieldAcceptedAt = Date.now();
 				// Submitted: the remaining work is finalization (or waiting on owned
 				// async jobs), so stop showing the last stale self-estimate.
-				if (completionProbe) progress.completionPercent = 99;
+				if (completionProbe && isCompletionProbeSupportedForModel(activeSession?.model)) {
+					progress.completionPercent = 99;
+				}
 				args.onYieldAccepted?.();
 			}
 		}
@@ -2976,7 +2978,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		setActiveSession: session => {
 			activeSession = session;
 			publishAdvisorState(session);
-			if (session && completionProbe && !completionProbeStarted) {
+			if (
+				session &&
+				completionProbe &&
+				!completionProbeStarted &&
+				isCompletionProbeSupportedForModel(session.model)
+			) {
 				completionProbeStarted = true;
 				startCompletionProbe({
 					session: () => activeSession,
@@ -4298,7 +4305,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			maxRuntimeMs,
 			// A peer's message gets a short answer, too short to probe; the owner's message is an
 			// assignment the owner waits on.
-			completionProbe: ownerWoken && options.completionProbe === true,
+			completionProbe:
+				ownerWoken && options.completionProbe === true && isCompletionProbeSupportedForModel(session.model),
 			signal: jobCancel.signal,
 			onProgress: progress => reportJobProgress?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
@@ -4839,7 +4847,7 @@ async function driveFollowUpTurn(
 		softRequestBudget,
 		softRequestBudgetNotice,
 		maxRuntimeMs: options.maxRuntimeMs ?? 0,
-		completionProbe: options.completionProbe ?? false,
+		completionProbe: (options.completionProbe ?? false) && isCompletionProbeSupportedForModel(session.model),
 	});
 
 	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });

@@ -15,6 +15,7 @@
  * agent is still streaming: a long `write` is invisible in history until it
  * finishes, so without it the estimate stalls near 0% for minutes.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	formatDuration,
@@ -38,13 +39,27 @@ import { cfgTaskCompletionProbe } from "./settings";
 const PROBE_DELAYS_MS = [2, 5, 10, 30, 60].map(minutes => minutes * 60_000);
 
 /**
+ * Whether `model` supports periodic completion probes. Stateful ACP side turns
+ * fork with a new session ID and cannot share the live prompt cache, so probing
+ * would cold-replay the full subagent transcript.
+ */
+export function isCompletionProbeSupportedForModel(model?: Pick<Model, "api">): boolean {
+	return model?.api !== "antigravity-acp";
+}
+
+/**
  * Whether a subagent spawned by a session at `parentDepth` gets completion probes.
  * Only the interactive TUI shows the estimate, so print/RPC/ACP/SDK hosts never pay
  * for it, and only the main agent's direct subagents (`parentDepth` 0) are probed.
- * Callers: the task executor and eval workpool, when building a run monitor.
+ * Callers: the task executor, persisted reviver and eval workpool, when building a run monitor.
  */
-export function isCompletionProbeEnabled(settings: Settings, parentDepth: number): boolean {
-	return parentDepth === 0 && isInteractiveHost() && cfgTaskCompletionProbe.get(settings);
+export function isCompletionProbeEnabled(settings: Settings, parentDepth: number, model?: Pick<Model, "api">): boolean {
+	return (
+		parentDepth === 0 &&
+		isInteractiveHost() &&
+		cfgTaskCompletionProbe.get(settings) &&
+		isCompletionProbeSupportedForModel(model)
+	);
 }
 
 /** Inputs for {@link startCompletionProbe}. */
@@ -188,12 +203,14 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
 export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const { signal } = options;
 	if (signal.aborted) return;
+	if (!isCompletionProbeSupportedForModel(options.session()?.model)) return;
 	let step = 0;
 	let timer: NodeJS.Timeout | undefined;
 	let previous: { percent: number; stage?: string; at: number } | undefined;
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
+		if (!isCompletionProbeSupportedForModel(session.model)) return;
 		try {
 			const usageOwner = {
 				sessionId: session.sessionManager.getSessionId(),
