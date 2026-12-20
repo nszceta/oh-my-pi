@@ -5,6 +5,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { Socket, TCPSocketListener } from "bun";
+import { capMcpToolOutput } from "./reconcile";
 
 /** One fixed tool advertised over MCP tools/list. */
 export interface McpToolDefinition {
@@ -43,6 +44,14 @@ const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 /** Result for any tool the host does not provide, including agy built-ins. */
 export const TOOL_UNAVAILABLE = "This tool is unavailable.";
 
+/** Optional budget and spill controls applied to `tools/call` replies in {@link McpBridge}. */
+export interface McpBridgeOptions {
+	/** Per-tool UTF-8 byte budget overrides keyed by tool name. */
+	budgets?: Readonly<Record<string, number>>;
+	/** Synchronous spill callback for oversized outputs that reach `McpBridge` uncapped. */
+	spill?: (fullText: string, toolName: string) => string | undefined;
+}
+
 /** Fixed-tool TCP server scoped to one agy process; close also terminates connected sockets. */
 export class McpBridge {
 	readonly port: number;
@@ -51,7 +60,12 @@ export class McpBridge {
 	#closed = false;
 
 	/** Start listening immediately on an ephemeral IPv4 loopback port. */
-	constructor(tools: readonly McpToolDefinition[], onCall: McpCallHandler, onDisconnect?: () => void) {
+	constructor(
+		tools: readonly McpToolDefinition[],
+		onCall: McpCallHandler,
+		onDisconnect?: () => void,
+		options?: McpBridgeOptions,
+	) {
 		const byName = new Map(tools.map(tool => [tool.name, tool]));
 		if (byName.size !== tools.length) throw new Error("Duplicate Antigravity CLI tool name");
 		this.#server = Bun.listen<Connection>({
@@ -86,7 +100,7 @@ export class McpBridge {
 					) {
 						const line = socket.data.buffer.slice(0, newline).trim();
 						socket.data.buffer = socket.data.buffer.slice(newline + 1);
-						if (line) handleLine(socket, line, tools, byName, onCall);
+						if (line) handleLine(socket, line, tools, byName, onCall, options);
 					}
 				},
 				close: socket => {
@@ -123,6 +137,7 @@ function handleLine(
 	tools: readonly McpToolDefinition[],
 	byName: ReadonlyMap<string, McpToolDefinition>,
 	onCall: McpCallHandler,
+	options?: McpBridgeOptions,
 ): void {
 	let request: unknown;
 	try {
@@ -183,7 +198,14 @@ function handleLine(
 			])
 				.then(
 					output => {
-						if (output) reply({ result: output });
+						if (output) {
+							reply({
+								result: capMcpToolOutput(tool.name, output, {
+									budgets: options?.budgets,
+									spill: options?.spill ? fullText => options.spill?.(fullText, tool.name) : undefined,
+								}),
+							});
+						}
 					},
 					() => reply({ result: { content: [{ type: "text", text: "Tool transport failed" }], isError: true } }),
 				)

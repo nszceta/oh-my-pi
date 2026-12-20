@@ -51,6 +51,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
@@ -5625,6 +5626,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
 						disableServerSideFallback: options.disableServerSideFallback,
+						saveArtifact: async content => {
+							const id = await sessionManager.saveArtifact(content);
+							return id ? spillUrl(id) : undefined;
+						},
 					}),
 					currentCostGate,
 				),

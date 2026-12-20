@@ -1,5 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText, shakeBlockRanges } from "@oh-my-pi/pi-utils/shake-text";
 import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils/spill-url";
@@ -446,22 +446,355 @@ export function blockBytes(blocks: readonly ContentBlock[]): number {
 }
 
 /**
- * Supply the actual delayed result only after agy's old prompt has confirmed cancellation.
- * `name` is the tool name agy called.
- */
-export function lateToolResultPrompt(result: ToolResultMessage, name: string): ContentBlock[] {
-	return [
-		{ type: "text", text: prompt.render(lateToolResultTemplate, { toolName: name, isError: result.isError }) },
-		...contentBlocks(result.content),
-		{ type: "text", text: "</tool_result>" },
-	];
-}
-
-/**
  * Largest UTF-8 text payload a tool result sends inline in its MCP reply. agy offloads MCP results
  * over 10,240 bytes to a file; the margin covers its per-part framing.
  */
-const MCP_INLINE_TEXT_BYTES = 8 * 1024;
+export const MCP_INLINE_TEXT_BYTES = 8 * 1024;
+
+/** Default per-tool UTF-8 byte budgets for text tool results entering agy (`antigravity-acp`). */
+export const AGY_TOOL_RESULT_TEXT_BUDGETS: Readonly<Record<string, number>> = {
+	read: 6 * 1024,
+	bash: 6 * 1024,
+	eval: 6 * 1024,
+	wait: 3 * 1024,
+	grep: 4 * 1024,
+};
+
+/** Default UTF-8 byte budget for tools without an explicit entry in {@link AGY_TOOL_RESULT_TEXT_BUDGETS}. */
+export const AGY_DEFAULT_TOOL_RESULT_TEXT_BYTES = 6 * 1024;
+
+/** Maps agy-facing bridged tool names onto their canonical omp tool budget keys. */
+const AGY_TOOL_BUDGET_ALIASES: Readonly<Record<string, string>> = {
+	read_file: "read",
+	list_dir: "read",
+	read_url_content: "read",
+	run_command: "bash",
+	grep_search: "grep",
+};
+
+const STATUS_NOTICE_LINE =
+	/^(?:\[(?:exit code -?\d+|timed out(?:\b[^\]]*)?|timeout clamped:[^\]]*|output incomplete:[^\]]*|not ready:[^\]]*)\]|(?:command\s+)?(?:exited with (?:code|status)\s+-?\d+|exit (?:code|status):\s*-?\d+|timed out(?:\b.*)?))$/i;
+const TRAILING_RAW_OUTPUT_LINE = /^\[raw output:\s*(local:\/\/\d+\.log)(?::raw)?\]$/i;
+const TRAILING_READ_FULL_LINE = /\b(?:Read|See)\s+(local:\/\/\d+\.log)\s+for full (?:output|report)\b/i;
+const TRAILING_FULL_OUTPUT_LINE = /^(?:Full output|Saved artifact):\s*(local:\/\/\d+\.log)\s*$/i;
+
+/** Options controlling provider-scoped capping and artifact recovery for tool results delivered to agy. */
+export interface ToolResultDeliveryOptions {
+	/** Explicit UTF-8 byte cap override for this delivery. */
+	maxBytes?: number;
+	/** Per-tool UTF-8 byte budget overrides keyed by omp or agy tool name. */
+	budgets?: Readonly<Record<string, number>>;
+	/** Override the MCP inline offload threshold (defaults to {@link MCP_INLINE_TEXT_BYTES}). */
+	mcpInlineBytes?: number;
+	/** Pre-persisted recoverable reference (e.g. `local://N.log` or spill file path) holding the complete output. */
+	artifactRef?: string;
+	/** Synchronous fallback persistence hook invoked only when text exceeds budget and no artifact ref exists. */
+	spill?: (fullText: string) => string | undefined;
+}
+
+/** Inspection summary of a tool result's text size against its agy inline budget. */
+export interface ToolResultBudgetInspection {
+	budget: number;
+	textBytes: number;
+	exceedsBudget: boolean;
+	fullText: string;
+	existingArtifactRef?: string;
+}
+
+/** Resolve the UTF-8 inline text budget for a tool result entering agy. */
+export function resolveToolResultTextBudget(
+	toolName: string,
+	agyName?: string,
+	overrides?: Readonly<Record<string, number>>,
+): number {
+	const candidates = [
+		agyName,
+		agyName ? AGY_TOOL_BUDGET_ALIASES[agyName] : undefined,
+		toolName,
+		AGY_TOOL_BUDGET_ALIASES[toolName],
+	];
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		const override = overrides?.[candidate];
+		if (override !== undefined && Number.isFinite(override) && override > 0) return Math.floor(override);
+	}
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		const budget = AGY_TOOL_RESULT_TEXT_BUDGETS[candidate];
+		if (budget !== undefined) return budget;
+	}
+	return AGY_DEFAULT_TOOL_RESULT_TEXT_BYTES;
+}
+
+/** Extract an existing complete spill/artifact reference from tool result metadata or trailing spill footers. */
+export function extractExistingArtifactRef(result: ToolResultMessage, fullText: string): string | undefined {
+	const details = result.details;
+	if (isRecord(details)) {
+		const meta = details.meta;
+		if (isRecord(meta) && !meta.artifactError) {
+			const truncation = meta.truncation;
+			if (
+				isRecord(truncation) &&
+				typeof truncation.artifactId === "string" &&
+				truncation.artifactId.length > 0 &&
+				!(typeof truncation.artifactElidedBytes === "number" && truncation.artifactElidedBytes > 0)
+			) {
+				return spillUrl(truncation.artifactId);
+			}
+			const minimized = meta.minimized;
+			if (isRecord(minimized) && typeof minimized.artifactId === "string" && minimized.artifactId.length > 0) {
+				return spillUrl(minimized.artifactId);
+			}
+		}
+		if (typeof details.artifactId === "string" && details.artifactId.length > 0 && !details.artifactError) {
+			return spillUrl(details.artifactId);
+		}
+	}
+	return extractTrailingSpillUrl(fullText);
+}
+
+function extractTrailingSpillUrl(text: string): string | undefined {
+	if (!text.includes("local://")) return undefined;
+	const lines = text.split("\n");
+	let inspected = 0;
+	for (let index = lines.length - 1; index >= 0 && inspected < 6; index--) {
+		const trimmed = lines[index]!.trim();
+		if (trimmed.length === 0) continue;
+		inspected++;
+		const rawMatch = TRAILING_RAW_OUTPUT_LINE.exec(trimmed);
+		if (rawMatch) return rawMatch[1];
+		const readMatch = TRAILING_READ_FULL_LINE.exec(trimmed);
+		if (readMatch) return readMatch[1];
+		const fullMatch = TRAILING_FULL_OUTPUT_LINE.exec(trimmed);
+		if (fullMatch) return fullMatch[1];
+	}
+	return undefined;
+}
+
+function extractTrailingStatusLines(text: string): { body: string; statusLines: string[] } {
+	const lines = text.split("\n");
+	const statusLines: string[] = [];
+	let end = lines.length;
+	let peeled = false;
+	for (let index = lines.length - 1; index >= 0 && statusLines.length < 8; index--) {
+		const line = lines[index]!;
+		const trimmed = line.trim();
+		if (trimmed.length === 0) {
+			if (peeled) end = index;
+			continue;
+		}
+		if (STATUS_NOTICE_LINE.test(trimmed)) {
+			statusLines.unshift(line);
+			end = index;
+			peeled = true;
+			continue;
+		}
+		if (TRAILING_RAW_OUTPUT_LINE.test(trimmed)) {
+			end = index;
+			peeled = true;
+			continue;
+		}
+		break;
+	}
+	if (!peeled) return { body: text, statusLines: [] };
+	while (end > 0 && lines[end - 1]!.trim().length === 0) end--;
+	return { body: lines.slice(0, end).join("\n"), statusLines };
+}
+
+function sliceHeadUtf8(buf: Buffer, maxBytes: number): { text: string; bytes: number; end: number } {
+	if (maxBytes <= 0 || buf.length === 0) return { text: "", bytes: 0, end: 0 };
+	if (buf.length <= maxBytes) return { text: buf.toString("utf8"), bytes: buf.length, end: buf.length };
+	let end = maxBytes;
+	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+	const minNewline = Math.floor(end * 0.5);
+	for (let index = end - 1; index >= minNewline; index--) {
+		if (buf[index] === 0x0a) {
+			end = index;
+			break;
+		}
+	}
+	while (end > 0 && buf[end - 1] === 0x0a) end--;
+	return { text: buf.subarray(0, end).toString("utf8"), bytes: end, end };
+}
+
+function sliceTailUtf8(
+	buf: Buffer,
+	maxBytes: number,
+	minStart: number,
+): { text: string; bytes: number; start: number } {
+	if (maxBytes <= 0 || buf.length === 0) return { text: "", bytes: 0, start: buf.length };
+	let start = Math.max(minStart, buf.length - maxBytes);
+	if (start >= buf.length) return { text: "", bytes: 0, start: buf.length };
+	while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+	const maxNewline = start + Math.floor((buf.length - start) * 0.5);
+	for (let index = start; index < maxNewline; index++) {
+		if (buf[index] === 0x0a) {
+			start = index + 1;
+			break;
+		}
+	}
+	while (start < buf.length && buf[start] === 0x0a) start++;
+	return { text: buf.subarray(start).toString("utf8"), bytes: buf.length - start, start };
+}
+
+/**
+ * Cap an oversized tool result's text to `budget` UTF-8 bytes using a UTF-8-safe head+tail slice,
+ * preserving leading/trailing exit status and timeout notices and attaching a clear truncation
+ * notice with any recoverable artifact reference.
+ */
+export function capToolResultText(
+	fullText: string,
+	budget: number,
+	toolLabel: string,
+	artifactRef?: string,
+): { text: string; bytes: number; truncated: boolean } {
+	const totalBytes = Buffer.byteLength(fullText, "utf8");
+	if (budget <= 0 || totalBytes <= budget) return { text: fullText, bytes: totalBytes, truncated: false };
+
+	const { body, statusLines } = extractTrailingStatusLines(fullText);
+	const firstNl = body.indexOf("\n");
+	const firstLine = firstNl >= 0 ? body.slice(0, firstNl) : body;
+	const leadingStatus = STATUS_NOTICE_LINE.test(firstLine.trim()) ? firstLine : undefined;
+	const leadingStatusBytes = leadingStatus ? Buffer.byteLength(leadingStatus, "utf8") : 0;
+
+	const refClause = artifactRef ? ` Full output: ${artifactRef}` : "";
+	const notice = `[Output truncated from ${totalBytes} bytes to fit ${budget}-byte antigravity-acp limit for ${toolLabel}.${refClause}]`;
+	const suffix = [...statusLines, notice].join("\n");
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+
+	if (suffixBytes >= budget) {
+		const text = leadingStatus && !statusLines.includes(leadingStatus) ? `${leadingStatus}\n${suffix}` : suffix;
+		return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: true };
+	}
+
+	const availableBytes = budget - suffixBytes - 1;
+	const bodyBuf = Buffer.from(body, "utf8");
+	if (bodyBuf.length <= availableBytes) {
+		const text = body.length > 0 ? `${body}\n${suffix}` : suffix;
+		return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: true };
+	}
+
+	const maxMarker = `\n[… ${totalBytes} bytes elided …]\n`;
+	const maxMarkerBytes = Buffer.byteLength(maxMarker, "utf8");
+
+	if (availableBytes <= maxMarkerBytes + 32) {
+		const headLimit = Math.max(availableBytes, leadingStatusBytes);
+		const head = sliceHeadUtf8(bodyBuf, Math.min(availableBytes, headLimit));
+		const text = head.text.length > 0 ? `${head.text}\n${suffix}` : suffix;
+		return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: true };
+	}
+
+	const bodyBudget = availableBytes - maxMarkerBytes;
+	const headBudget = Math.max(Math.floor(bodyBudget * 0.6), Math.min(bodyBudget, leadingStatusBytes));
+	const tailBudget = Math.max(0, bodyBudget - headBudget);
+
+	const head = sliceHeadUtf8(bodyBuf, headBudget);
+	const tail = sliceTailUtf8(bodyBuf, tailBudget, head.end);
+	const elidedBytes = Math.max(0, bodyBuf.length - head.bytes - tail.bytes);
+	const markerText = `[… ${elidedBytes} bytes elided …]`;
+
+	let text: string;
+	if (head.text.length > 0 && tail.text.length > 0) {
+		text = `${head.text}\n${markerText}\n${tail.text}\n${suffix}`;
+	} else if (head.text.length > 0) {
+		text = `${head.text}\n${markerText}\n${suffix}`;
+	} else if (tail.text.length > 0) {
+		text = `${markerText}\n${tail.text}\n${suffix}`;
+	} else {
+		text = suffix;
+	}
+	return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: true };
+}
+
+/** Measure a tool result against its agy inline budget and locate any existing artifact pointer. */
+export function inspectToolResultForBudget(
+	result: ToolResultMessage,
+	name: string,
+	options?: Pick<ToolResultDeliveryOptions, "maxBytes" | "budgets">,
+): ToolResultBudgetInspection {
+	const texts: string[] = [];
+	let textBytes = 0;
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
+		if (part.type === "text") {
+			texts.push(part.text);
+			textBytes += Buffer.byteLength(part.text, "utf8");
+		}
+	}
+	const budget = options?.maxBytes ?? resolveToolResultTextBudget(result.toolName, name, options?.budgets);
+	const exceedsBudget = textBytes > budget;
+	const fullText = exceedsBudget ? texts.join("\n") : "";
+	const existingArtifactRef = exceedsBudget ? extractExistingArtifactRef(result, fullText) : undefined;
+	return { budget, textBytes, exceedsBudget, fullText, existingArtifactRef };
+}
+
+/**
+ * Guard an {@link McpToolOutput} before `McpBridge` writes a `tools/call` reply.
+ * Outputs within budget pass through unchanged; oversized text is capped while preserving
+ * `isError`, image blocks, and status/timeout notices.
+ */
+export function capMcpToolOutput(
+	toolName: string,
+	output: McpToolOutput,
+	options?: Pick<ToolResultDeliveryOptions, "maxBytes" | "budgets" | "artifactRef" | "spill">,
+): McpToolOutput {
+	const texts: string[] = [];
+	const images: Extract<McpContent, { type: "image" }>[] = [];
+	let textBytes = 0;
+	for (const part of output.content) {
+		if (part.type === "image") {
+			images.push(part);
+		} else {
+			texts.push(part.text);
+			textBytes += Buffer.byteLength(part.text, "utf8");
+		}
+	}
+	const limit =
+		options?.maxBytes ??
+		Math.min(resolveToolResultTextBudget(toolName, toolName, options?.budgets), MCP_INLINE_TEXT_BYTES);
+	if (textBytes <= limit) return output;
+	const fullText = texts.join("\n");
+	const artifactRef = options?.artifactRef ?? extractTrailingSpillUrl(fullText) ?? options?.spill?.(fullText);
+	const capped = capToolResultText(fullText, limit, toolName, artifactRef);
+	return {
+		content: [{ type: "text", text: capped.text }, ...images],
+		...(output.isError !== undefined ? { isError: output.isError } : {}),
+	};
+}
+
+/**
+ * Supply the actual delayed result only after agy's old prompt has confirmed cancellation.
+ * `name` is the tool name agy called.
+ */
+export function lateToolResultPrompt(
+	result: ToolResultMessage,
+	name: string,
+	options?: ToolResultDeliveryOptions,
+): ContentBlock[] {
+	const texts: string[] = [];
+	const images: ImageContent[] = [];
+	let textBytes = 0;
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
+		if (part.type === "image") {
+			images.push(part);
+		} else {
+			texts.push(part.text);
+			textBytes += Buffer.byteLength(part.text, "utf8");
+		}
+	}
+	const budget = options?.maxBytes ?? resolveToolResultTextBudget(result.toolName, name, options?.budgets);
+	const header: ContentBlock = {
+		type: "text",
+		text: prompt.render(lateToolResultTemplate, { toolName: name, isError: result.isError }),
+	};
+	if (textBytes <= budget) {
+		return [header, ...contentBlocks(result.content), { type: "text", text: "</tool_result>" }];
+	}
+	const fullText = texts.join("\n");
+	const artifactRef =
+		options?.artifactRef ?? extractExistingArtifactRef(result, fullText) ?? options?.spill?.(fullText);
+	const capped = capToolResultText(fullText, budget, name, artifactRef);
+	return [header, { type: "text", text: capped.text }, ...images, { type: "text", text: "</tool_result>" }];
+}
 
 /** How one tool result reaches agy: the MCP reply plus ACP prompt blocks sent ahead of it. */
 export interface ToolResultDelivery {
@@ -470,11 +803,17 @@ export interface ToolResultDelivery {
 }
 
 /**
- * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP images and
- * oversized MCP text to files it cannot open, so that content travels as a `<tool_result>`
- * prompt block and the MCP reply points at it. `name` is the tool name agy called.
+ * Split a tool result between its MCP reply and ACP prompt blocks while enforcing the
+ * provider-scoped per-tool inline text budget on both paths. Small results pass through
+ * unchanged; oversized text is capped with a truncation notice and recoverable artifact
+ * pointer while preserving images, `isError`, exit status, and timeout notices. `name` is
+ * the tool name agy called.
  */
-export function toolResultDelivery(result: ToolResultMessage, name: string): ToolResultDelivery {
+export function toolResultDelivery(
+	result: ToolResultMessage,
+	name: string,
+	options?: ToolResultDeliveryOptions,
+): ToolResultDelivery {
 	const texts: McpContent[] = [];
 	const images: ImageContent[] = [];
 	let textBytes = 0;
@@ -486,15 +825,51 @@ export function toolResultDelivery(result: ToolResultMessage, name: string): Too
 			textBytes += Buffer.byteLength(part.text, "utf8");
 		}
 	}
-	const whole = textBytes > MCP_INLINE_TEXT_BYTES;
-	if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
-	const attrs = { toolName: name, isError: result.isError, whole };
-	const reference: McpContent = { type: "text", text: prompt.render(toolResultReferenceTemplate, attrs) };
+	const budget = options?.maxBytes ?? resolveToolResultTextBudget(result.toolName, name, options?.budgets);
+	const mcpInlineLimit = options?.mcpInlineBytes ?? MCP_INLINE_TEXT_BYTES;
+
+	if (textBytes <= budget) {
+		const whole = textBytes > mcpInlineLimit;
+		if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
+		const attrs = { toolName: name, isError: result.isError, whole, capped: false };
+		const reference: McpContent = { type: "text", text: prompt.render(toolResultReferenceTemplate, attrs) };
+		return {
+			mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
+			prompt: [
+				{ type: "text", text: prompt.render(toolResultBlockTemplate, attrs) },
+				...contentBlocks(whole ? result.content : images),
+				{ type: "text", text: "</tool_result>" },
+			],
+		};
+	}
+
+	const fullText = texts.map(part => (part.type === "text" ? part.text : "")).join("\n");
+	const artifactRef =
+		options?.artifactRef ?? extractExistingArtifactRef(result, fullText) ?? options?.spill?.(fullText);
+
+	const imageRefText =
+		images.length > 0 ? prompt.render(toolResultReferenceTemplate, { whole: false, capped: true }) : "";
+	const imageRefBytes = imageRefText ? Buffer.byteLength(imageRefText, "utf8") : 0;
+	const willStayInlineWithImages = images.length > 0 && budget <= mcpInlineLimit;
+	const textCapBudget = willStayInlineWithImages && budget > imageRefBytes + 128 ? budget - imageRefBytes : budget;
+
+	const capped = capToolResultText(fullText, textCapBudget, name, artifactRef);
+	const cappedBlock: McpContent = { type: "text", text: capped.text };
+	const whole = capped.bytes + imageRefBytes > mcpInlineLimit;
+
+	if (!whole && images.length === 0) {
+		return { mcp: { content: [cappedBlock], isError: result.isError }, prompt: [] };
+	}
+	const attrs = { toolName: name, isError: result.isError, whole, capped: true };
+	const reference: McpContent = {
+		type: "text",
+		text: whole ? prompt.render(toolResultReferenceTemplate, attrs) : imageRefText,
+	};
 	return {
-		mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
+		mcp: { content: whole ? [reference] : [cappedBlock, reference], isError: result.isError },
 		prompt: [
 			{ type: "text", text: prompt.render(toolResultBlockTemplate, attrs) },
-			...contentBlocks(whole ? result.content : images),
+			...(whole ? [{ type: "text" as const, text: capped.text }, ...images] : images),
 			{ type: "text", text: "</tool_result>" },
 		],
 	};

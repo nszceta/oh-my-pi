@@ -2140,7 +2140,13 @@ function mapOptionsForApi<TApi extends Api>(
 				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && agyModel.reasoning
 					? standardEffort(requireSupportedEffort(agyModel, options.reasoning))
 					: undefined;
-			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning, agySandbox: options?.agySandbox });
+			return castApi<"antigravity-acp">({
+				...base,
+				cwd: options?.cwd,
+				reasoning,
+				agySandbox: options?.agySandbox,
+				agySaveArtifact: options?.agySaveArtifact,
+			});
 		}
 		default:
 			throw new AIError.ConfigurationError(`Unhandled API in mapOptionsForApi: ${model.api}`);

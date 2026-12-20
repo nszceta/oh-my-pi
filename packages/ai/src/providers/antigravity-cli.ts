@@ -245,6 +245,7 @@ async function runStep(
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 		sandbox: options.agySandbox,
+		saveArtifact: options.agySaveArtifact,
 	};
 	const sessions = options.providerSessionState;
 	const key = sessionKey(options.sessionId ?? "default");

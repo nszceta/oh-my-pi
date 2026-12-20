@@ -15,10 +15,14 @@ import {
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
-import { maxReplayBytes, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	AGY_TOOL_RESULT_TEXT_BUDGETS,
+	maxReplayBytes,
+	transcriptDigest,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
+import { McpBridge, type McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { ContentBlock, PromptResponse, SessionConfigOption, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
@@ -1460,6 +1464,452 @@ describe("AgyHost on-disk conversations", () => {
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("AgyHost tool-result text caps and artifact recovery", () => {
+	const BASH_TOOL = {
+		name: "bash",
+		description: "Run a shell command",
+		parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+	};
+	const GREP_TOOL = {
+		name: "grep",
+		description: "Search files",
+		parameters: {
+			type: "object",
+			properties: {
+				pattern: { type: "string" },
+				path: { type: "string" },
+				case: { type: "boolean" },
+			},
+			required: ["pattern", "path"],
+		},
+	};
+	const WAIT_TOOL = {
+		name: "wait",
+		description: "Wait for jobs",
+		parameters: { type: "object", properties: { timeout: { type: "number" } } },
+	};
+	const ALL_TOOLS = [READ_TOOL, BASH_TOOL, GREP_TOOL, WAIT_TOOL];
+
+	function mcpOutputText(output: McpToolOutput): string {
+		return output.content
+			.filter((part): part is { type: "text"; text: string } => part.type === "text")
+			.map(part => part.text)
+			.join("\n");
+	}
+
+	function blocksText(blocks: readonly ContentBlock[]): string {
+		return blocks
+			.filter((part): part is Extract<ContentBlock, { type: "text" }> => part.type === "text")
+			.map(part => part.text)
+			.join("\n");
+	}
+
+	function resultForStep(
+		writer: StepWriter,
+		content: ToolResultMessage["content"],
+		overrides: Partial<ToolResultMessage> = {},
+	): ToolResultMessage {
+		const call = writer.output.content.find(block => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("step emitted no tool call");
+		return {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content,
+			isError: false,
+			timestamp: 0,
+			...overrides,
+		};
+	}
+
+	function createSingleToolHost(
+		harness: Harness,
+		agyToolName: string,
+		agyArgs: Record<string, unknown>,
+		hostOptions: { holdLimitMs?: number; mcpInlineBytes?: number } = {},
+	): {
+		host: AgyHost;
+		prompts: ContentBlock[][];
+		mcpOutputs: McpToolOutput[];
+	} {
+		const prompts: ContentBlock[][] = [];
+		const mcpOutputs: McpToolOutput[] = [];
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			...hostOptions,
+			startTransport: options => {
+				let cancelled = Promise.withResolvers<void>();
+				let activePrompt: PromiseWithResolvers<PromptResponse> | undefined;
+				let parkedCall: Promise<McpToolOutput> | undefined;
+				const connection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
+						prompts.push(params.prompt);
+						if (prompts.length === 1) {
+							activePrompt = Promise.withResolvers<PromptResponse>();
+							options.onUpdate({
+								sessionId: params.sessionId,
+								update: {
+									sessionUpdate: "tool_call",
+									toolCallId: "t1",
+									title: `mcp_ide-tools_${agyToolName}`,
+								},
+							});
+							const callPromise = options.onCall(agyToolName, agyArgs, params.sessionId);
+							parkedCall = callPromise;
+							const winner = await Promise.race([
+								callPromise.then(output => ({ kind: "output" as const, output })),
+								cancelled.promise.then(() => ({ kind: "cancelled" as const })),
+								activePrompt.promise.then(response => ({ kind: "steered" as const, response })),
+							]);
+							if (winner.kind === "cancelled") {
+								parkedCall = undefined;
+								return { stopReason: "cancelled" };
+							}
+							if (winner.kind === "steered") {
+								return winner.response;
+							}
+							parkedCall = undefined;
+							mcpOutputs.push(winner.output);
+							harness.emitText(options, params.sessionId, "done");
+							return { stopReason: "end_turn" };
+						}
+						// Steering prompt settles the parked prompt first, then waits for the MCP reply to resume.
+						if (activePrompt) {
+							const prior = activePrompt;
+							activePrompt = undefined;
+							prior.resolve({ stopReason: "end_turn" });
+						}
+						if (parkedCall) {
+							const pending = parkedCall;
+							parkedCall = undefined;
+							mcpOutputs.push(await pending);
+						}
+						harness.emitText(options, params.sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => {
+						cancelled.resolve();
+						cancelled = Promise.withResolvers<void>();
+					},
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		return { host, prompts, mcpOutputs };
+	}
+
+	it("delivers small text results byte-for-byte unchanged on MCP without spilling", async () => {
+		const harness = new Harness();
+		const { host, prompts, mcpOutputs } = createSingleToolHost(harness, "read_file", { AbsolutePath: "/repo/a.ts" });
+		let savedCount = 0;
+		try {
+			const smallText = "small exact payload\nline 2\n";
+			const messages: Message[] = [user("read a.ts")];
+			const parked = await harness.step(messages, host, ALL_TOOLS);
+			messages.push(parked.output, resultForStep(parked, [{ type: "text", text: smallText }]));
+
+			const done = await harness.step(messages, host, ALL_TOOLS, {
+				saveArtifact: async () => {
+					savedCount++;
+					return "local://unused.log";
+				},
+			});
+			expect(done.output.stopReason).toBe("stop");
+			expect(savedCount).toBe(0);
+			expect(prompts).toHaveLength(1);
+			expect(mcpOutputs).toEqual([{ content: [{ type: "text", text: smallText }], isError: false }]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("caps oversized results to each per-tool default budget and saves complete output via session saveArtifact", async () => {
+		const cases = [
+			{
+				agyName: "read_file",
+				agyArgs: { AbsolutePath: "/repo/big.ts" },
+				budget: AGY_TOOL_RESULT_TEXT_BUDGETS.read!,
+			},
+			{
+				agyName: "run_command",
+				agyArgs: { CommandLine: "cat big.log" },
+				budget: AGY_TOOL_RESULT_TEXT_BUDGETS.bash!,
+			},
+			{
+				agyName: "wait",
+				agyArgs: { timeout: 5 },
+				budget: AGY_TOOL_RESULT_TEXT_BUDGETS.wait!,
+			},
+			{
+				agyName: "grep_search",
+				agyArgs: { SearchPath: "/repo", Query: "needle" },
+				budget: AGY_TOOL_RESULT_TEXT_BUDGETS.grep!,
+			},
+		] as const;
+
+		for (const { agyName, agyArgs, budget } of cases) {
+			const harness = new Harness();
+			const { host, prompts, mcpOutputs } = createSingleToolHost(harness, agyName, agyArgs);
+			const artifacts = new Map<string, string>();
+			try {
+				const oversized = Array.from(
+					{ length: 300 },
+					(_, i) => `${agyName}-row-${String(i).padStart(3, "0")}: ${"v".repeat(50)}`,
+				).join("\n");
+				const messages: Message[] = [user(`run ${agyName}`)];
+				const parked = await harness.step(messages, host, ALL_TOOLS);
+				messages.push(parked.output, resultForStep(parked, [{ type: "text", text: oversized }]));
+
+				const done = await harness.step(messages, host, ALL_TOOLS, {
+					saveArtifact: async content => {
+						const ref = `local://${artifacts.size + 1}.log`;
+						artifacts.set(ref, content);
+						return ref;
+					},
+				});
+
+				expect(done.output.stopReason).toBe("stop");
+				// Capped result fits inline in MCP; no extra uncapped ACP prompt block is sent.
+				expect(prompts).toHaveLength(1);
+				expect(mcpOutputs).toHaveLength(1);
+				const deliveredText = mcpOutputText(mcpOutputs[0]!);
+				expect(Buffer.byteLength(deliveredText, "utf8")).toBeLessThanOrEqual(budget);
+				expect(deliveredText).toContain("Output truncated");
+				expect(deliveredText).toContain("Full output: local://1.log");
+				expect(deliveredText).not.toContain(oversized);
+				expect(artifacts.get("local://1.log")).toBe(oversized);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("persists complete output to a readable spill file when saveArtifact is absent, preserving isError, exit status, timeout notices, and images", async () => {
+		const harness = new Harness();
+		const { host, prompts, mcpOutputs } = createSingleToolHost(harness, "run_command", { CommandLine: "long-job" });
+		try {
+			const oversizedBody = Array.from({ length: 300 }, (_, i) => `out-${i}: ${"b".repeat(50)}`).join("\n");
+			const fullOutput = `[timed out after 30s]\n${oversizedBody}\n\n[exit code 124]`;
+			const image = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+			const messages: Message[] = [user("run long-job")];
+			const parked = await harness.step(messages, host, ALL_TOOLS);
+			messages.push(
+				parked.output,
+				resultForStep(parked, [{ type: "text", text: fullOutput }, image], { isError: true }),
+			);
+
+			const done = await harness.step(messages, host, ALL_TOOLS);
+			expect(done.output.stopReason).toBe("stop");
+			expect(mcpOutputs).toHaveLength(1);
+			expect(mcpOutputs[0]!.isError).toBe(true);
+
+			const deliveredMcpText = mcpOutputText(mcpOutputs[0]!);
+			expect(Buffer.byteLength(deliveredMcpText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+			expect(deliveredMcpText).toContain("[timed out after 30s]");
+			expect(deliveredMcpText).toContain("[exit code 124]");
+			expect(deliveredMcpText).toContain("Output truncated");
+
+			const match = /Full output:\s*(\S+)\]/.exec(deliveredMcpText);
+			expect(match?.[1]).toBeDefined();
+			const spilledPath = match![1]!;
+			expect(fs.existsSync(spilledPath)).toBe(true);
+			expect(await Bun.file(spilledPath).text()).toBe(fullOutput);
+
+			// Steer prompt carries only the image block, never the raw oversized text.
+			expect(prompts).toHaveLength(2);
+			expect(prompts[1]).toContainEqual(image);
+			expect(blocksText(prompts[1]!)).not.toContain(oversizedBody);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("enforces the per-tool budget on ACP <tool_result> prompt blocks for both steer-routed and detached late results", async () => {
+		const oversized = Array.from({ length: 300 }, (_, i) => `row-${i}: ${"k".repeat(50)}`).join("\n");
+
+		// 1. Steer-routed ACP <tool_result> prompt block (when capped text exceeds mcpInlineBytes).
+		{
+			const harness = new Harness();
+			const { host, prompts, mcpOutputs } = createSingleToolHost(
+				harness,
+				"read_file",
+				{ AbsolutePath: "/repo/big.ts" },
+				{ mcpInlineBytes: 1024 },
+			);
+			const artifacts = new Map<string, string>();
+			try {
+				const messages: Message[] = [user("read big.ts")];
+				const parked = await harness.step(messages, host, ALL_TOOLS);
+				messages.push(parked.output, resultForStep(parked, [{ type: "text", text: oversized }]));
+
+				await harness.step(messages, host, ALL_TOOLS, {
+					saveArtifact: async content => {
+						const ref = `local://${artifacts.size + 1}.log`;
+						artifacts.set(ref, content);
+						return ref;
+					},
+				});
+
+				expect(mcpOutputs).toHaveLength(1);
+				expect(mcpOutputs[0]!.content).toEqual([
+					{ type: "text", text: "[The output of this result is attached to the next message.]" },
+				]);
+				expect(prompts).toHaveLength(2);
+				const promptBody = prompts[1]![1];
+				expect(promptBody?.type).toBe("text");
+				const promptBodyText = promptBody?.type === "text" ? promptBody.text : "";
+				expect(Buffer.byteLength(promptBodyText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+				expect(promptBodyText).toContain("Output truncated");
+				expect(promptBodyText).toContain("Full output: local://1.log");
+				expect(artifacts.get("local://1.log")).toBe(oversized);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		}
+
+		// 2. Detached late tool result delivered via lateToolResultPrompt ACP <tool_result> block.
+		{
+			const harness = new Harness();
+			const holdLimitMs = 1_000;
+			const { host, prompts } = createSingleToolHost(harness, "wait", { timeout: 10 }, { holdLimitMs });
+			const artifacts = new Map<string, string>();
+			try {
+				const messages: Message[] = [user("wait for job")];
+				const parked = await harness.step(messages, host, ALL_TOOLS);
+				const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
+				expect(hold).toBeDefined();
+				hold!.callback();
+
+				const waitOutput = `${oversized}\n[timed out after 10s]`;
+				messages.push(
+					parked.output,
+					resultForStep(parked, [{ type: "text", text: waitOutput }], { isError: true }),
+				);
+				await harness.step(messages, host, ALL_TOOLS, {
+					saveArtifact: async content => {
+						const ref = `local://${artifacts.size + 1}.log`;
+						artifacts.set(ref, content);
+						return ref;
+					},
+				});
+
+				expect(prompts).toHaveLength(2);
+				const lateBody = prompts[1]![1];
+				expect(lateBody?.type).toBe("text");
+				const lateText = lateBody?.type === "text" ? lateBody.text : "";
+				expect(Buffer.byteLength(lateText, "utf8")).toBeLessThanOrEqual(3 * 1024);
+				expect(lateText).toContain("[timed out after 10s]");
+				expect(lateText).toContain("Full output: local://1.log");
+				expect(artifacts.get("local://1.log")).toBe(waitOutput);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("reuses an existing session artifact pointer from details without writing a duplicate spill", async () => {
+		const harness = new Harness();
+		const { host, mcpOutputs } = createSingleToolHost(harness, "grep_search", {
+			SearchPath: "/repo",
+			Query: "match",
+		});
+		let saveCalls = 0;
+		try {
+			const oversized = Array.from({ length: 200 }, (_, i) => `match-${i}: ${"m".repeat(40)}`).join("\n");
+			const messages: Message[] = [user("grep match")];
+			const parked = await harness.step(messages, host, ALL_TOOLS);
+			messages.push(
+				parked.output,
+				resultForStep(parked, [{ type: "text", text: oversized }], {
+					details: { meta: { truncation: { artifactId: "9" } } },
+				}),
+			);
+
+			await harness.step(messages, host, ALL_TOOLS, {
+				saveArtifact: async () => {
+					saveCalls++;
+					return "local://99.log";
+				},
+			});
+
+			expect(saveCalls).toBe(0);
+			expect(fs.existsSync(path.join(harness.geminiDir, "tool-results"))).toBe(false);
+			const delivered = mcpOutputText(mcpOutputs[0]!);
+			expect(Buffer.byteLength(delivered, "utf8")).toBeLessThanOrEqual(4 * 1024);
+			expect(delivered).toContain("Full output: local://9.log");
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("caps oversized tools/call replies in McpBridge before writing to the socket", async () => {
+		const oversized = "g".repeat(10 * 1024) + "\n[exit code 2]";
+		const spilled: string[] = [];
+		const bridge = new McpBridge(
+			[{ name: "grep_search", description: "grep", inputSchema: { type: "object" } }],
+			async () => ({ content: [{ type: "text", text: oversized }], isError: true }),
+			undefined,
+			{
+				spill: full => {
+					spilled.push(full);
+					return "local://77.log";
+				},
+			},
+		);
+		const replyLine = Promise.withResolvers<string>();
+		let buffer = "";
+		const client = await Bun.connect({
+			hostname: "127.0.0.1",
+			port: bridge.port,
+			socket: {
+				data(_socket, chunk) {
+					buffer += new TextDecoder().decode(chunk);
+					const nl = buffer.indexOf("\n");
+					if (nl >= 0) replyLine.resolve(buffer.slice(0, nl));
+				},
+				open() {},
+				close() {},
+				error(_socket, err) {
+					replyLine.reject(err);
+				},
+			},
+		});
+		try {
+			client.write(
+				`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "grep_search", arguments: {} } })}\n`,
+			);
+			const parsed = JSON.parse(await replyLine.promise) as { result: McpToolOutput };
+			expect(parsed.result.isError).toBe(true);
+			const text = mcpOutputText(parsed.result);
+			expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(4 * 1024);
+			expect(text).toContain("[exit code 2]");
+			expect(text).toContain("Full output: local://77.log");
+			expect(spilled).toEqual([oversized]);
+		} finally {
+			client.end();
+			bridge.close();
 		}
 	});
 });

@@ -1,11 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
 import {
+	AGY_DEFAULT_TOOL_RESULT_TEXT_BYTES,
+	AGY_TOOL_RESULT_TEXT_BUDGETS,
 	blockBytes,
+	capMcpToolOutput,
 	chunkInputBlocks,
+	lateToolResultPrompt,
 	ledgerEntries,
+	MCP_INLINE_TEXT_BYTES,
 	planTurn,
 	replayPrompts,
+	resolveToolResultTextBudget,
+	type ToolResultDelivery,
 	toolResultDelivery,
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
@@ -556,36 +563,78 @@ describe("antigravity-cli replayPrompts", () => {
 });
 
 describe("antigravity-cli toolResultDelivery", () => {
-	it("keeps small text inline over MCP and sends nothing ahead of it", () => {
-		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)), "read_file")).toEqual({
-			mcp: { content: [{ type: "text", text: "x".repeat(8 * 1024) }], isError: false },
+	function mcpText(delivery: ToolResultDelivery): string {
+		return delivery.mcp.content
+			.filter((part): part is { type: "text"; text: string } => part.type === "text")
+			.map(part => part.text)
+			.join("\n");
+	}
+
+	function promptBodyTexts(blocks: readonly ContentBlock[]): string[] {
+		return blocks
+			.filter((part): part is Extract<ContentBlock, { type: "text" }> => part.type === "text")
+			.map(part => part.text);
+	}
+
+	it("exports the expected per-tool default budgets for read, bash/eval, wait, grep, and fallback tools", () => {
+		expect(MCP_INLINE_TEXT_BYTES).toBe(8 * 1024);
+		expect(AGY_TOOL_RESULT_TEXT_BUDGETS).toEqual({
+			read: 6 * 1024,
+			bash: 6 * 1024,
+			eval: 6 * 1024,
+			wait: 3 * 1024,
+			grep: 4 * 1024,
+		});
+		expect(AGY_DEFAULT_TOOL_RESULT_TEXT_BYTES).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("read", "read_file")).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("read", "list_dir")).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("read", "read_url_content")).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("bash", "run_command")).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("eval", "eval")).toBe(6 * 1024);
+		expect(resolveToolResultTextBudget("wait", "wait")).toBe(3 * 1024);
+		expect(resolveToolResultTextBudget("grep", "grep_search")).toBe(4 * 1024);
+		expect(resolveToolResultTextBudget("custom_tool", "custom_tool")).toBe(6 * 1024);
+	});
+
+	it("keeps small text byte-for-byte unchanged on both MCP and ACP prompt paths", () => {
+		const exactRead = "x".repeat(6 * 1024);
+		let spilled = false;
+		expect(
+			toolResultDelivery(toolResultMessage("agy_1", exactRead, { toolName: "read" }), "read_file", {
+				spill: () => {
+					spilled = true;
+					return "local://unused.log";
+				},
+			}),
+		).toEqual({
+			mcp: { content: [{ type: "text", text: exactRead }], isError: false },
 			prompt: [],
 		});
-	});
+		expect(spilled).toBe(false);
 
-	it("moves text over agy's MCP inline limit, measured in UTF-8 bytes, into a tool_result prompt block", () => {
-		// 3,000 CJK chars = 9,000 UTF-8 bytes: under the limit in UTF-16 units, over it in bytes.
-		const text = "表".repeat(3000);
-		const image = img("c21hbGw=");
-		const delivery = toolResultDelivery(
-			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+		// When text fits within budget but exceeds mcpInlineBytes, the ACP <tool_result> prompt path keeps it verbatim.
+		const promptWithinBudget = "hello-prompt-path";
+		const routed = toolResultDelivery(
+			toolResultMessage("agy_1", promptWithinBudget, { toolName: "read" }),
 			"read_file",
+			{ mcpInlineBytes: 4 },
 		);
-
-		expect(delivery.mcp).toEqual({
+		expect(routed.mcp).toEqual({
 			content: [{ type: "text", text: "[The full output of this result is attached to the next message.]" }],
-			isError: true,
+			isError: false,
 		});
-		// agy sees the tool under the name it called, not the omp tool it ran as.
-		expect(delivery.prompt).toEqual([
-			{ type: "text", text: 'Full output returned by `read_file` (failed):\n<tool_result name="read_file">' },
-			{ type: "text", text },
-			image,
+		expect(routed.prompt).toEqual([
+			{ type: "text", text: 'Full output returned by `read_file`:\n<tool_result name="read_file">' },
+			{ type: "text", text: promptWithinBudget },
 			{ type: "text", text: "</tool_result>" },
 		]);
+
+		// Small late tool result also passes through unchanged on the ACP prompt path.
+		const late = lateToolResultPrompt(toolResultMessage("agy_1", exactRead, { toolName: "read" }), "read_file");
+		expect(late[1]).toEqual({ type: "text", text: exactRead });
 	});
 
-	it("keeps small text inline but moves images into the prompt block", () => {
+	it("keeps small text inline but moves images into the prompt block unchanged", () => {
 		const image = img("c21hbGw=");
 		const delivery = toolResultDelivery(
 			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Read image" }, image] }),
@@ -597,5 +646,214 @@ describe("antigravity-cli toolResultDelivery", () => {
 			{ type: "text", text: "[The images from this result are attached to the next message.]" },
 		]);
 		expect(delivery.prompt.slice(1)).toEqual([image, { type: "text", text: "</tool_result>" }]);
+	});
+
+	it("caps oversized multi-byte UTF-8 text instead of bypassing via the >8 KiB prompt block, preserving images and isError", () => {
+		// 3,000 CJK chars = 9,000 UTF-8 bytes: exceeds both the 6 KiB read cap and 8 KiB MCP inline threshold.
+		const text = "表".repeat(3000);
+		const image = img("c21hbGw=");
+		const saved: string[] = [];
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+			"read_file",
+			{
+				spill: full => {
+					saved.push(full);
+					return "local://11.log";
+				},
+			},
+		);
+
+		expect(saved).toEqual([text]);
+		expect(delivery.mcp.isError).toBe(true);
+		const inlineText = mcpText(delivery);
+		expect(Buffer.byteLength(inlineText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(inlineText).not.toContain("\uFFFD");
+		expect(inlineText).toContain("Output truncated from 9000 bytes");
+		expect(inlineText).toContain("local://11.log");
+		expect(delivery.mcp.content.at(-1)).toEqual({
+			type: "text",
+			text: "[The images from this result are attached to the next message.]",
+		});
+		// Prompt carries only the image block, never the raw 9,000-byte payload.
+		expect(delivery.prompt).toEqual([
+			{ type: "text", text: 'Images returned by `read_file` (failed):\n<tool_result name="read_file">' },
+			image,
+			{ type: "text", text: "</tool_result>" },
+		]);
+	});
+
+	it("caps oversized text results across both MCP and ACP <tool_result> prompt paths with retrievable full output", () => {
+		const oversized = Array.from(
+			{ length: 400 },
+			(_, i) => `line-${String(i).padStart(3, "0")}: ${"a".repeat(40)}`,
+		).join("\n");
+		const spilled = new Map<string, string>();
+		const spill = (full: string) => {
+			const ref = `local://${spilled.size + 1}.log`;
+			spilled.set(ref, full);
+			return ref;
+		};
+
+		// 1. Standard delivery (>8 KiB original): capped inline in MCP, zero raw text in prompt.
+		const mcpDelivery = toolResultDelivery(toolResultMessage("agy_1", oversized, { toolName: "read" }), "read_file", {
+			spill,
+		});
+		const inline = mcpText(mcpDelivery);
+		expect(Buffer.byteLength(inline, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(mcpDelivery.prompt).toEqual([]);
+		expect(inline).toContain("line-000:");
+		expect(inline).toContain("line-399:");
+		expect(inline).toContain("local://1.log");
+		expect(spilled.get("local://1.log")).toBe(oversized);
+
+		// 2. ACP <tool_result> prompt path (when capped output exceeds mcpInlineBytes): still capped to budget.
+		const promptDelivery = toolResultDelivery(
+			toolResultMessage("agy_2", oversized, { toolName: "read" }),
+			"read_file",
+			{ mcpInlineBytes: 1024, spill },
+		);
+		expect(promptDelivery.mcp).toEqual({
+			content: [{ type: "text", text: "[The output of this result is attached to the next message.]" }],
+			isError: false,
+		});
+		const promptPayload = promptDelivery.prompt[1];
+		expect(promptPayload?.type).toBe("text");
+		const promptPayloadText = promptPayload?.type === "text" ? promptPayload.text : "";
+		expect(Buffer.byteLength(promptPayloadText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(promptPayloadText).not.toContain(oversized);
+		expect(promptPayloadText).toContain("Output truncated");
+		expect(promptPayloadText).toContain("local://2.log");
+		expect(spilled.get("local://2.log")).toBe(oversized);
+
+		// 3. Late ACP <tool_result> prompt path: also capped to budget with retrievable reference.
+		const lateBlocks = lateToolResultPrompt(
+			toolResultMessage("agy_3", oversized, { toolName: "read" }),
+			"read_file",
+			{
+				spill,
+			},
+		);
+		const latePayload = lateBlocks[1];
+		expect(latePayload?.type).toBe("text");
+		const lateText = latePayload?.type === "text" ? latePayload.text : "";
+		expect(Buffer.byteLength(lateText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(lateText).toContain("local://3.log");
+		expect(spilled.get("local://3.log")).toBe(oversized);
+	});
+
+	it("enforces each per-tool default cap for read (6 KiB), bash (6 KiB), wait (3 KiB), and grep (4 KiB)", () => {
+		const cases = [
+			{ toolName: "read", agyName: "read_file", budget: 6 * 1024 },
+			{ toolName: "bash", agyName: "run_command", budget: 6 * 1024 },
+			{ toolName: "wait", agyName: "wait", budget: 3 * 1024 },
+			{ toolName: "grep", agyName: "grep_search", budget: 4 * 1024 },
+		] as const;
+
+		for (const { toolName, agyName, budget } of cases) {
+			const exact = "z".repeat(budget);
+			const exactDelivery = toolResultDelivery(toolResultMessage("id-ok", exact, { toolName }), agyName);
+			expect(exactDelivery).toEqual({
+				mcp: { content: [{ type: "text", text: exact }], isError: false },
+				prompt: [],
+			});
+
+			const oversized = Array.from({ length: 300 }, (_, i) => `${toolName}-line-${i}: ${"q".repeat(50)}`).join("\n");
+			let savedFull: string | undefined;
+			const cappedDelivery = toolResultDelivery(toolResultMessage("id-big", oversized, { toolName }), agyName, {
+				spill: full => {
+					savedFull = full;
+					return `local://${toolName}.log`;
+				},
+			});
+			const text = mcpText(cappedDelivery);
+			expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(budget);
+			expect(cappedDelivery.prompt).toEqual([]);
+			expect(text).toContain(`to fit ${budget}-byte antigravity-acp limit`);
+			expect(text).toContain(`local://${toolName}.log`);
+			expect(savedFull).toBe(oversized);
+		}
+	});
+
+	it("reuses an existing session artifact pointer instead of spilling a duplicate copy", () => {
+		const oversized = "m".repeat(12 * 1024);
+		let spillCalls = 0;
+		const fromDetails = toolResultDelivery(
+			toolResultMessage("agy_1", oversized, {
+				toolName: "bash",
+				details: { meta: { truncation: { artifactId: "7" } } },
+			}),
+			"run_command",
+			{
+				spill: () => {
+					spillCalls++;
+					return "local://99.log";
+				},
+			},
+		);
+		expect(spillCalls).toBe(0);
+		expect(mcpText(fromDetails)).toContain("Full output: local://7.log");
+
+		const fromFooter = toolResultDelivery(
+			toolResultMessage("agy_2", `${oversized}\n[exit code 1]\n[raw output: local://12.log:raw]`, {
+				toolName: "bash",
+				isError: true,
+			}),
+			"run_command",
+			{
+				spill: () => {
+					spillCalls++;
+					return "local://99.log";
+				},
+			},
+		);
+		expect(spillCalls).toBe(0);
+		const footerText = mcpText(fromFooter);
+		expect(Buffer.byteLength(footerText, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(footerText).toContain("[exit code 1]");
+		expect(footerText).toContain("Full output: local://12.log");
+	});
+
+	it("preserves isError, exit status, timeout notices, and images intact even on single-line floods", () => {
+		const singleLineFlood = "x".repeat(14 * 1024);
+		const full = `[timed out after 30s]\n${singleLineFlood}\n\n[exit code 124]`;
+		const image = img("aW1n");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_err", "", {
+				toolName: "bash",
+				content: [{ type: "text", text: full }, image],
+				isError: true,
+			}),
+			"run_command",
+			{ artifactRef: "local://55.log" },
+		);
+
+		expect(delivery.mcp.isError).toBe(true);
+		const inline = mcpText(delivery);
+		expect(Buffer.byteLength(inline, "utf8")).toBeLessThanOrEqual(6 * 1024);
+		expect(inline).toContain("[timed out after 30s]");
+		expect(inline).toContain("[exit code 124]");
+		expect(inline).toContain("Full output: local://55.log");
+		expect(delivery.prompt).toContainEqual(image);
+		expect(promptBodyTexts(delivery.prompt).join("\n")).not.toContain(singleLineFlood);
+	});
+
+	it("guards direct MCP replies via capMcpToolOutput without modifying within-budget outputs", () => {
+		const small = { content: [{ type: "text" as const, text: "ok" }], isError: false };
+		expect(capMcpToolOutput("wait", small)).toBe(small);
+
+		const big = "w".repeat(10 * 1024) + "\n[timed out after 15s]";
+		const guarded = capMcpToolOutput(
+			"wait",
+			{ content: [{ type: "text", text: big }], isError: true },
+			{
+				spill: () => "local://88.log",
+			},
+		);
+		expect(guarded.isError).toBe(true);
+		const text = guarded.content[0]?.type === "text" ? guarded.content[0].text : "";
+		expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(3 * 1024);
+		expect(text).toContain("[timed out after 15s]");
+		expect(text).toContain("Full output: local://88.log");
 	});
 });
