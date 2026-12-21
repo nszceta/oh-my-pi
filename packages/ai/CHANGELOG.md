@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing prompt cache on owned rewinds and cross-restart resumes, and capped oversized succeeded tool-call arguments during transcript replay ([#16](https://github.com/DeprecatedLuke/oh-my-pi/pull/16) by [@nszceta](https://github.com/nszceta))
+
 ## [19.8.2] - 2026-12-18
 
 - Changed the Antigravity CLI tool surface to agy's own tool names and argument shapes (`read_file`, `grep_search`, `run_command`, `edit_file`, …); calls still run as omp's tools
