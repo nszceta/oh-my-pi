@@ -37,13 +37,15 @@ import noToolsTemplate from "./no-tools.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
 	appendLedger,
+	type ConversationRestoreInfo,
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
-	inspectConversationCheckpoint,
+	inspectConversationRestore,
 	locateConversation,
 	readConversationCheckpoint,
 	readLedger,
+	truncateConversationInPlace,
 } from "./conversation-store";
 import {
 	type McpCallHandler,
@@ -102,6 +104,8 @@ const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 export interface AgyStepOptions {
 	/** Account-scoped agy configuration and conversation directory; a session's conversation follows it. */
 	geminiDir: string;
+	/** Stable caller session id used to distinguish same-session resumes from cross-session forks. */
+	sessionId?: string;
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
@@ -207,6 +211,8 @@ interface AgyProcess extends AgyTransport {
 interface Conversation {
 	id: string;
 	loaded: boolean;
+	/** Account directory where this host actively loaded or created the conversation. */
+	geminiDir?: string;
 	/** omp model id the conversation was last configured for. */
 	model?: string;
 	/** `model` value last sent to agy; differs from `model` for effort-suffixed rosters. */
@@ -221,6 +227,7 @@ interface Conversation {
 interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
+	sessionId?: string;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -370,6 +377,7 @@ export class AgyHost implements ProviderSessionState {
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
+			sessionId: options.sessionId,
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
@@ -465,46 +473,70 @@ export class AgyHost implements ProviderSessionState {
 				this.#process.instructionsKey = instructionsKey;
 			}
 			let loadId: string | undefined;
+			let loadInPlace = false;
 			let nativeForkId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
-				if (!conversation.loaded) loadId = conversation.id;
+				if (!conversation.loaded) {
+					loadId = conversation.id;
+					loadInPlace = conversation.geminiDir === this.#geminiDir;
+				}
 			} else if (plan.kind === "restore") {
 				const { checkpoint, digest } = plan;
 				let from: string | undefined;
-				let checkpointState: "tip" | "rewind" | undefined;
+				let restoreInfo: ConversationRestoreInfo | undefined;
 				try {
 					from = locateConversation(this.#geminiDir, plan.conversationId);
 					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
-					checkpointState = inspectConversationCheckpoint(from, plan.conversationId, checkpoint, digest);
+					restoreInfo = inspectConversationRestore(
+						from,
+						plan.conversationId,
+						checkpoint,
+						digest,
+						options.sessionId,
+					);
 				} catch (error) {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
-				// An owned store already at its recorded tip reloads in place to keep the provider's prompt
-				// cache warm; unowned tips prefer native session/fork; rewinds and cross-account restores
-				// copy-on-fork via SQLite.
-				if (
-					checkpointState === "tip" &&
-					from === this.#geminiDir &&
-					this.#ownedConversations.get(plan.conversationId) === this.#geminiDir
-				) {
-					loadId = plan.conversationId;
-				} else if (checkpointState === "tip" && from === this.#geminiDir && this.#process?.supportsFork) {
-					nativeForkId = plan.conversationId;
-				} else if (from && checkpointState) {
-					try {
-						loadId = this.#own(
-							forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }),
-						);
-					} catch (error) {
-						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
-							error: error instanceof Error ? error.message : String(error),
-						});
+				if (from && restoreInfo) {
+					const inProcessOwned = this.#ownedConversations.get(plan.conversationId) === this.#geminiDir;
+					const isOwnedSameAccount = from === this.#geminiDir && (inProcessOwned || restoreInfo.ownedBySession);
+					if (isOwnedSameAccount && restoreInfo.state === "tip") {
+						loadId = plan.conversationId;
+						loadInPlace = true;
+					} else if (isOwnedSameAccount && restoreInfo.state === "rewind" && restoreInfo.isLatestCheckpoint) {
+						if (this.#conversation?.id === plan.conversationId && this.#conversation.loaded) {
+							await this.#setup(this.#unloadConversation());
+						}
+						try {
+							truncateConversationInPlace(from, plan.conversationId, { checkpoint, digest });
+							this.#recorded = undefined;
+							loadId = plan.conversationId;
+							loadInPlace = true;
+						} catch (error) {
+							logger.debug("Antigravity CLI in-place rewind failed; falling back to fork", {
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}
+					} else if (restoreInfo.state === "tip" && from === this.#geminiDir && this.#process?.supportsFork) {
+						// Native session/fork reads the source store from the process's own account directory.
+						nativeForkId = plan.conversationId;
 					}
-					if (!loadId) plan = { kind: "fresh", replay: [...context.messages] };
+					if (!loadId && !nativeForkId) {
+						try {
+							loadId = this.#own(
+								forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }),
+							);
+						} catch (error) {
+							logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}
+						if (!loadId) plan = { kind: "fresh", replay: [...context.messages] };
+					}
 				} else {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
@@ -520,7 +552,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else if (loadId) {
 				try {
-					await this.#setup(this.#loadConversation(this.#claim(loadId), cwd));
+					await this.#setup(this.#loadConversation(loadInPlace ? loadId : this.#claim(loadId), cwd));
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
@@ -547,6 +579,7 @@ export class AgyHost implements ProviderSessionState {
 				this.#conversation = {
 					id: created.sessionId,
 					loaded: true,
+					geminiDir: this.#geminiDir,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
@@ -933,6 +966,7 @@ export class AgyHost implements ProviderSessionState {
 			this.#conversation = {
 				id: forked.sessionId,
 				loaded: true,
+				geminiDir: this.#geminiDir,
 				agyModels: modelValues(forked.configOptions),
 				defaultEffort: thoughtLevel(forked.configOptions),
 			};
@@ -1017,6 +1051,7 @@ export class AgyHost implements ProviderSessionState {
 			this.#conversation = {
 				id,
 				loaded: true,
+				geminiDir: this.#geminiDir,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
@@ -1595,7 +1630,7 @@ export class AgyHost implements ProviderSessionState {
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
-				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest);
+				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest, step.sessionId);
 			} catch {
 				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available");
 			}

@@ -509,6 +509,7 @@ describe("AgyHost chunked replay and context overflow", () => {
 function seedRestoreSource(
 	geminiDir: string,
 	modelId: string,
+	ownerSessionId?: string,
 ): { sourceId: string; storePath: string; messages: Message[] } {
 	const sourceId = crypto.randomUUID();
 	const storePath = conversationStorePath(geminiDir, sourceId);
@@ -563,7 +564,7 @@ function seedRestoreSource(
 		stopReason: "stop",
 	});
 	const digest = transcriptDigest([firstUser, firstAssistantBase]);
-	const checkpoint = readConversationCheckpoint(geminiDir, sourceId, digest);
+	const checkpoint = readConversationCheckpoint(geminiDir, sourceId, digest, ownerSessionId);
 	const firstAssistant = {
 		...firstAssistantBase,
 		providerPayload: {
@@ -772,6 +773,487 @@ describe("AgyHost restore forking", () => {
 			expect(host.conversationId).toBe(copiedForkId);
 		} finally {
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("truncates an owned rewind with an uncommitted tail in place and reloads the same cascade_id", async () => {
+		const harness = new Harness();
+		try {
+			const events: string[] = [];
+			const forkCalls: unknown[] = [];
+			const promptSessions: string[] = [];
+			let turnNumber = 0;
+
+			function initStore(sessionId: string): string {
+				const storePath = conversationStorePath(harness.geminiDir, sessionId);
+				fs.mkdirSync(path.dirname(storePath), { recursive: true });
+				const db = new Database(storePath);
+				try {
+					db.run("PRAGMA journal_mode = WAL");
+					db.run(`
+						CREATE TABLE trajectory_meta (
+							cascade_id TEXT NOT NULL,
+							trajectory_id TEXT NOT NULL,
+							trajectory_type INTEGER NOT NULL
+						);
+						CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, data BLOB NOT NULL);
+						CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+						CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+						CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+					`);
+					db.run("INSERT INTO trajectory_meta (cascade_id, trajectory_id, trajectory_type) VALUES (?, ?, ?)", [
+						sessionId,
+						crypto.randomUUID(),
+						1,
+					]);
+					db.run("INSERT INTO steps (idx, step_type, data) VALUES (0, 10, ?), (1, 20, ?)", [
+						Buffer.from("step-0"),
+						Buffer.from("step-1"),
+					]);
+					db.run("INSERT INTO gen_metadata (idx, data) VALUES (0, ?)", [Buffer.from("gen-0")]);
+					db.run("INSERT INTO executor_metadata (idx, data) VALUES (0, ?)", [Buffer.from("exec-0")]);
+				} finally {
+					db.close();
+				}
+				return storePath;
+			}
+
+			let abortPromptCancelled = Promise.withResolvers<void>();
+			const abortPromptStarted = Promise.withResolvers<void>();
+			const host = new AgyHost({
+				schedule: harness.schedule,
+				startTransport: options => {
+					const controller = new AbortController();
+					const connection = {
+						signal: controller.signal,
+						initialize: async () => ({
+							agentCapabilities: { sessionCapabilities: { fork: {} } },
+						}),
+						newSession: async () => {
+							const sessionId = crypto.randomUUID();
+							harness.sessions.push(sessionId);
+							initStore(sessionId);
+							events.push(`new:${sessionId}`);
+							return { sessionId, configOptions: [] };
+						},
+						loadSession: async (params: { sessionId: string }) => {
+							harness.loadSessions.push(params.sessionId);
+							events.push(`load:${params.sessionId}`);
+							// Verify trailing uncommitted rows are already gone before agy loads the store.
+							const check = new Database(conversationStorePath(harness.geminiDir, params.sessionId), {
+								readonly: true,
+							});
+							try {
+								expect(check.query("SELECT idx FROM steps ORDER BY idx").all()).toEqual([
+									{ idx: 0 },
+									{ idx: 1 },
+								]);
+							} finally {
+								check.close();
+							}
+							return { configOptions: [] };
+						},
+						closeSession: async (params: { sessionId: string }) => {
+							events.push(`close:${params.sessionId}`);
+							return {};
+						},
+						unstable_forkSession: async (params: unknown) => {
+							forkCalls.push(params);
+							return { sessionId: crypto.randomUUID(), configOptions: [] };
+						},
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string }) => {
+							turnNumber++;
+							promptSessions.push(params.sessionId);
+							if (turnNumber === 1) {
+								harness.emitText(options, params.sessionId, "turn 1 reply");
+								return { stopReason: "end_turn" };
+							}
+							if (turnNumber === 2) {
+								// Simulate uncommitted rows written by agy before user aborts the turn.
+								const db = new Database(conversationStorePath(harness.geminiDir, params.sessionId));
+								try {
+									db.run("INSERT INTO steps (idx, step_type, data) VALUES (2, 30, ?)", [
+										Buffer.from("aborted-step-2"),
+									]);
+									db.run("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)", [Buffer.from("aborted-gen-1")]);
+									db.run("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)", [
+										Buffer.from("aborted-exec-1"),
+									]);
+								} finally {
+									db.close();
+								}
+								abortPromptStarted.resolve();
+								await abortPromptCancelled.promise;
+								return { stopReason: "cancelled" };
+							}
+							harness.emitText(options, params.sessionId, "retried reply");
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => {
+							abortPromptCancelled.resolve();
+							abortPromptCancelled = Promise.withResolvers<void>();
+						},
+					} as unknown as AgyConnection;
+					const transport = new FakeTransport(connection);
+					harness.transports.push(transport);
+					return Promise.resolve(transport);
+				},
+			});
+
+			const u1 = user("first");
+			const turn1 = await harness.step([u1], host, undefined, { sessionId: "sess-owned" });
+			const convId = harness.sessions[0]!;
+			expect(host.conversationId).toBe(convId);
+
+			// Start turn 2 and abort it after agy writes uncommitted rows to the DB.
+			const abort = new AbortController();
+			const abortedTurn = harness.step([u1, turn1.output, user("aborted")], host, undefined, {
+				sessionId: "sess-owned",
+				signal: abort.signal,
+			});
+			await abortPromptStarted.promise;
+			await Promise.resolve();
+			abort.abort();
+			await expect(abortedTurn).rejects.toThrow("Request was aborted");
+
+			// Turn 3 rewinds to turn 1's checkpoint with a new user prompt -> must unload, truncate in place, and load same id.
+			const retried = await harness.step([u1, turn1.output, user("retried")], host, undefined, {
+				sessionId: "sess-owned",
+			});
+
+			expect(retried.output.content).toEqual([{ type: "text", text: "retried reply" }]);
+			expect(forkCalls).toEqual([]);
+			expect(harness.loadSessions).toEqual([convId]);
+			expect(events).toEqual([`new:${convId}`, `close:${convId}`, `load:${convId}`]);
+			expect(promptSessions).toEqual([convId, convId, convId]);
+			expect(host.conversationId).toBe(convId);
+			const dbFiles = fs
+				.readdirSync(path.join(harness.geminiDir, "antigravity-cli", "conversations"))
+				.filter(name => name.endsWith(".db"));
+			expect(dbFiles).toEqual([`${convId}.db`]);
+		} finally {
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("still forks to a new UUID when rewinding behind a later committed checkpoint and leaves source store intact", async () => {
+		const harness = new Harness();
+		try {
+			const forkCalls: unknown[] = [];
+			const promptSessions: string[] = [];
+			let turnNumber = 0;
+
+			const host = new AgyHost({
+				schedule: harness.schedule,
+				startTransport: options => {
+					const controller = new AbortController();
+					const connection = {
+						signal: controller.signal,
+						initialize: async () => ({
+							agentCapabilities: { sessionCapabilities: { fork: {} } },
+						}),
+						newSession: async () => {
+							const sessionId = crypto.randomUUID();
+							harness.sessions.push(sessionId);
+							const storePath = conversationStorePath(harness.geminiDir, sessionId);
+							fs.mkdirSync(path.dirname(storePath), { recursive: true });
+							const db = new Database(storePath);
+							try {
+								db.run("PRAGMA journal_mode = WAL");
+								db.run(`
+									CREATE TABLE trajectory_meta (
+										cascade_id TEXT NOT NULL,
+										trajectory_id TEXT NOT NULL,
+										trajectory_type INTEGER NOT NULL
+									);
+									CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, data BLOB NOT NULL);
+									CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+									CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+									CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+								`);
+								db.run(
+									"INSERT INTO trajectory_meta (cascade_id, trajectory_id, trajectory_type) VALUES (?, ?, ?)",
+									[sessionId, crypto.randomUUID(), 1],
+								);
+								db.run("INSERT INTO steps (idx, step_type, data) VALUES (0, 10, ?), (1, 20, ?)", [
+									Buffer.from("step-0"),
+									Buffer.from("step-1"),
+								]);
+								db.run("INSERT INTO gen_metadata (idx, data) VALUES (0, ?)", [Buffer.from("gen-0")]);
+								db.run("INSERT INTO executor_metadata (idx, data) VALUES (0, ?)", [Buffer.from("exec-0")]);
+							} finally {
+								db.close();
+							}
+							return { sessionId, configOptions: [] };
+						},
+						loadSession: async (params: { sessionId: string }) => {
+							harness.loadSessions.push(params.sessionId);
+							return { configOptions: [] };
+						},
+						closeSession: async () => ({}),
+						unstable_forkSession: async (params: unknown) => {
+							forkCalls.push(params);
+							return { sessionId: crypto.randomUUID(), configOptions: [] };
+						},
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string }) => {
+							turnNumber++;
+							promptSessions.push(params.sessionId);
+							if (turnNumber === 2) {
+								// Turn 2 commits additional rows to the store before end_turn checkpoints it.
+								const db = new Database(conversationStorePath(harness.geminiDir, params.sessionId));
+								try {
+									db.run("INSERT INTO steps (idx, step_type, data) VALUES (2, 30, ?)", [
+										Buffer.from("committed-step-2"),
+									]);
+									db.run("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)", [
+										Buffer.from("committed-gen-1"),
+									]);
+									db.run("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)", [
+										Buffer.from("committed-exec-1"),
+									]);
+								} finally {
+									db.close();
+								}
+							}
+							harness.emitText(options, params.sessionId, `reply ${turnNumber}`);
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => ({}),
+					} as unknown as AgyConnection;
+					const transport = new FakeTransport(connection);
+					harness.transports.push(transport);
+					return Promise.resolve(transport);
+				},
+			});
+
+			const u1 = user("first");
+			const turn1 = await harness.step([u1], host, undefined, { sessionId: "sess-tree" });
+			const sourceId = harness.sessions[0]!;
+			const u2 = user("branch A");
+			await harness.step([u1, turn1.output, u2], host, undefined, { sessionId: "sess-tree" });
+
+			// Now rewind back to turn 1 behind committed turn 2 -> must fork to a new UUID and preserve source DB.
+			const branchB = await harness.step([u1, turn1.output, user("branch B")], host, undefined, {
+				sessionId: "sess-tree",
+			});
+
+			expect(branchB.output.content).toEqual([{ type: "text", text: "reply 3" }]);
+			expect(forkCalls).toEqual([]);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkedId = harness.loadSessions[0]!;
+			expect(forkedId).not.toBe(sourceId);
+			expect(host.conversationId).toBe(forkedId);
+			expect(promptSessions).toEqual([sourceId, sourceId, forkedId]);
+
+			// Source store still contains turn 2's committed rows intact.
+			const sourceDb = new Database(conversationStorePath(harness.geminiDir, sourceId), { readonly: true });
+			try {
+				expect(sourceDb.query("SELECT idx FROM steps ORDER BY idx").all()).toEqual([
+					{ idx: 0 },
+					{ idx: 1 },
+					{ idx: 2 },
+				]);
+			} finally {
+				sourceDb.close();
+			}
+		} finally {
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("reloads same-session tip in place across restart and dispose() preserves the persisted store", async () => {
+		const harness = new Harness();
+		try {
+			const { sourceId, storePath, messages } = seedRestoreSource(
+				harness.geminiDir,
+				harness.model.id,
+				"session-resume-same",
+			);
+			const forkCalls: unknown[] = [];
+			const promptSessions: string[] = [];
+
+			const host = new AgyHost({
+				schedule: harness.schedule,
+				startTransport: options => {
+					const controller = new AbortController();
+					const exited = Promise.withResolvers<number>();
+					const connection = {
+						signal: controller.signal,
+						initialize: async () => ({
+							agentCapabilities: { sessionCapabilities: { fork: {} } },
+						}),
+						newSession: async () => {
+							const sessionId = crypto.randomUUID();
+							harness.sessions.push(sessionId);
+							return { sessionId, configOptions: [] };
+						},
+						loadSession: async (params: { sessionId: string }) => {
+							harness.loadSessions.push(params.sessionId);
+							return { configOptions: [] };
+						},
+						unstable_forkSession: async (params: unknown) => {
+							forkCalls.push(params);
+							return { sessionId: crypto.randomUUID(), configOptions: [] };
+						},
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string }) => {
+							promptSessions.push(params.sessionId);
+							harness.emitText(options, params.sessionId, "resumed in place");
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => ({}),
+					} as unknown as AgyConnection;
+					const transport: AgyTransport = {
+						connection,
+						exited: exited.promise,
+						close: () => {
+							controller.abort();
+							exited.resolve(0);
+						},
+					};
+					return Promise.resolve(transport);
+				},
+			});
+
+			const writer = await harness.step(messages, host, undefined, { sessionId: "session-resume-same" });
+
+			expect(writer.output.content).toEqual([{ type: "text", text: "resumed in place" }]);
+			expect(forkCalls).toEqual([]);
+			expect(harness.loadSessions).toEqual([sourceId]);
+			expect(harness.sessions).toEqual([]);
+			expect(promptSessions).toEqual([sourceId]);
+			expect(host.conversationId).toBe(sourceId);
+
+			const dbFiles = fs
+				.readdirSync(path.join(harness.geminiDir, "antigravity-cli", "conversations"))
+				.filter(name => name.endsWith(".db"));
+			expect(dbFiles).toEqual([`${sourceId}.db`]);
+
+			// dispose() must NOT delete a persisted store loaded in place that this host did not create.
+			await host.dispose();
+			expect(fs.existsSync(storePath)).toBe(true);
+			expect(fs.existsSync(path.join(harness.geminiDir, "omp-checkpoints", `${sourceId}.jsonl`))).toBe(true);
+		} finally {
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("forks instead of loading in place when a fresh host restores with a different sessionId", async () => {
+		// With native sessionCapabilities.fork advertised -> uses unstable_forkSession.
+		const nativeHarness = new Harness();
+		try {
+			const { sourceId, messages } = seedRestoreSource(
+				nativeHarness.geminiDir,
+				nativeHarness.model.id,
+				"session-origin",
+			);
+			const nativeForkId = crypto.randomUUID();
+			const forkCalls: { sessionId: string }[] = [];
+			const promptSessions: string[] = [];
+
+			const host = new AgyHost({
+				schedule: nativeHarness.schedule,
+				startTransport: options => {
+					const controller = new AbortController();
+					const connection = {
+						signal: controller.signal,
+						initialize: async () => ({
+							agentCapabilities: { sessionCapabilities: { fork: {} } },
+						}),
+						newSession: async () => {
+							const sessionId = crypto.randomUUID();
+							nativeHarness.sessions.push(sessionId);
+							return { sessionId, configOptions: [] };
+						},
+						loadSession: async (params: { sessionId: string }) => {
+							nativeHarness.loadSessions.push(params.sessionId);
+							return { configOptions: [] };
+						},
+						unstable_forkSession: async (params: { sessionId: string }) => {
+							forkCalls.push(params);
+							return { sessionId: nativeForkId, configOptions: [] };
+						},
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string }) => {
+							promptSessions.push(params.sessionId);
+							nativeHarness.emitText(options, params.sessionId, "forked child");
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => ({}),
+					} as unknown as AgyConnection;
+					const transport = new FakeTransport(connection);
+					nativeHarness.transports.push(transport);
+					return Promise.resolve(transport);
+				},
+			});
+
+			await nativeHarness.step(messages, host, undefined, { sessionId: "session-fork-child" });
+
+			expect(forkCalls).toHaveLength(1);
+			expect(forkCalls[0]!.sessionId).toBe(sourceId);
+			expect(nativeHarness.loadSessions).toEqual([]);
+			expect(promptSessions).toEqual([nativeForkId]);
+			expect(host.conversationId).toBe(nativeForkId);
+		} finally {
+			fs.rmSync(nativeHarness.geminiDir, { recursive: true, force: true });
+		}
+
+		// Without sessionCapabilities.fork -> uses SQLite forkConversation to a new UUID.
+		const sqliteHarness = new Harness();
+		try {
+			const { sourceId, messages } = seedRestoreSource(
+				sqliteHarness.geminiDir,
+				sqliteHarness.model.id,
+				"session-origin",
+			);
+			const promptSessions: string[] = [];
+
+			const host = new AgyHost({
+				schedule: sqliteHarness.schedule,
+				startTransport: options => {
+					const controller = new AbortController();
+					const connection = {
+						signal: controller.signal,
+						initialize: async () => ({
+							agentCapabilities: { sessionCapabilities: {} },
+						}),
+						newSession: async () => {
+							const sessionId = crypto.randomUUID();
+							sqliteHarness.sessions.push(sessionId);
+							return { sessionId, configOptions: [] };
+						},
+						loadSession: async (params: { sessionId: string }) => {
+							sqliteHarness.loadSessions.push(params.sessionId);
+							return { configOptions: [] };
+						},
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string }) => {
+							promptSessions.push(params.sessionId);
+							sqliteHarness.emitText(options, params.sessionId, "sqlite forked child");
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => ({}),
+					} as unknown as AgyConnection;
+					const transport = new FakeTransport(connection);
+					sqliteHarness.transports.push(transport);
+					return Promise.resolve(transport);
+				},
+			});
+
+			await sqliteHarness.step(messages, host, undefined, { sessionId: "session-fork-child" });
+
+			expect(sqliteHarness.loadSessions).toHaveLength(1);
+			const copiedForkId = sqliteHarness.loadSessions[0]!;
+			expect(copiedForkId).not.toBe(sourceId);
+			expect(promptSessions).toEqual([copiedForkId]);
+			expect(host.conversationId).toBe(copiedForkId);
+		} finally {
+			fs.rmSync(sqliteHarness.geminiDir, { recursive: true, force: true });
 		}
 	});
 });

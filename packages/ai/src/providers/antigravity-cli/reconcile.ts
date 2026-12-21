@@ -203,6 +203,11 @@ const IMAGE_BLOCK_BYTES = 256;
 // Reserve 30% of the model context window for agy's system prompt, tools, output, and headroom.
 const REPLAY_CONTEXT_FRACTION = 0.7;
 const CONSERVATIVE_BYTES_PER_TOKEN = 3;
+/** Maximum UTF-8 bytes for one already-succeeded tool call's serialized arguments during replay. */
+export const REPLAY_TOOL_CALL_ARGS_MAX_BYTES = 4 * 1024;
+/** Maximum UTF-8 bytes kept per string field when eliding an oversized succeeded tool call during replay. */
+export const REPLAY_TOOL_CALL_FIELD_MAX_BYTES = 512;
+const REPLAY_TOOL_CALL_SUCCEEDED_NOTE = "tool call already succeeded";
 
 export interface ReplayBudgetOptions {
 	/** Hard upper bound across all chunks; exceeding it throws a context-overflow error instead of truncating. */
@@ -260,7 +265,9 @@ export function chunkInputBlocks(blocks: readonly ContentBlock[], options?: Repl
  *   cuts the tail at {@link AGY_PROMPT_BYTES}.
  * - When it exceeds `options.maxBytes`, throws a `prompt is too long` context-overflow error
  *   so omp triggers compaction rather than silently discarding messages.
- * Tool calls appear in the agy-facing form recorded on their step.
+ * Tool calls appear in the agy-facing form recorded on their step; oversized arguments on
+ * already-succeeded tool calls are capped to {@link REPLAY_TOOL_CALL_ARGS_MAX_BYTES} while
+ * preserving metadata, failed calls, and pending calls verbatim.
  */
 export function replayPrompts(replay: readonly Message[], options?: ReplayBudgetOptions): ContentBlock[][] {
 	let split = replay.length;
@@ -270,13 +277,18 @@ export function replayPrompts(replay: readonly Message[], options?: ReplayBudget
 	const resumed = input.length === 0;
 	if (resumed) input.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	const calls = new Map<string, AntigravityCliToolCall>();
+	const succeededToolCallIds = new Set<string>();
 	for (const message of replay) {
+		if (message.role === "toolResult") {
+			if (!message.isError) succeededToolCallIds.add(message.toolCallId);
+			continue;
+		}
 		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
 		const call = message.providerPayload.call;
 		const id = message.content.find(part => part.type === "toolCall")?.id;
 		if (call && id) calls.set(id, call);
 	}
-	const history = replay.slice(0, split).flatMap(message => historyBlocks(message, calls));
+	const history = replay.slice(0, split).flatMap(message => historyBlocks(message, calls, succeededToolCallIds));
 	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate) };
 	const close: ContentBlock = { type: "text", text: "## End of earlier conversation" };
 	const limit = options?.chunkBytes ?? SINGLE_PROMPT_BUDGET;
@@ -334,8 +346,68 @@ function contextOverflowError(kind: string, totalBytes: number, maxBytes: number
 	);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function elideReplayToolCallStrings(value: unknown): unknown {
+	if (typeof value === "string") {
+		const bytes = Buffer.byteLength(value, "utf8");
+		return bytes > REPLAY_TOOL_CALL_FIELD_MAX_BYTES
+			? `[omitted ${bytes} bytes; ${REPLAY_TOOL_CALL_SUCCEEDED_NOTE}]`
+			: value;
+	}
+	if (Array.isArray(value)) {
+		return value.map(item => elideReplayToolCallStrings(item));
+	}
+	if (isPlainObject(value)) {
+		const out: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value)) {
+			out[key] = elideReplayToolCallStrings(entry);
+		}
+		return out;
+	}
+	return value;
+}
+
+function formatReplayToolCallArguments(args: unknown, succeeded: boolean): string {
+	const raw = stableStringifyJson(args);
+	const rawBytes = Buffer.byteLength(raw, "utf8");
+	if (!succeeded || rawBytes <= REPLAY_TOOL_CALL_ARGS_MAX_BYTES) return raw;
+
+	const elided = stableStringifyJson(elideReplayToolCallStrings(args));
+	if (Buffer.byteLength(elided, "utf8") <= REPLAY_TOOL_CALL_ARGS_MAX_BYTES) return elided;
+
+	const fallback = stableStringifyJson({
+		_omittedBytes: rawBytes,
+		_note: REPLAY_TOOL_CALL_SUCCEEDED_NOTE,
+	});
+	if (!isPlainObject(args)) return fallback;
+
+	const summary: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(args)) {
+		if (
+			typeof value === "boolean" ||
+			typeof value === "number" ||
+			(typeof value === "string" && Buffer.byteLength(value, "utf8") <= REPLAY_TOOL_CALL_FIELD_MAX_BYTES)
+		) {
+			summary[key] = value;
+		}
+	}
+	summary._omittedBytes = rawBytes;
+	summary._note = REPLAY_TOOL_CALL_SUCCEEDED_NOTE;
+	const summarized = stableStringifyJson(summary);
+	return Buffer.byteLength(summarized, "utf8") <= REPLAY_TOOL_CALL_ARGS_MAX_BYTES ? summarized : fallback;
+}
+
 /** One message as labelled blocks; `calls` maps a tool call id to the form agy received it in. */
-function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityCliToolCall>): ContentBlock[] {
+function historyBlocks(
+	message: Message,
+	calls: ReadonlyMap<string, AntigravityCliToolCall>,
+	succeededToolCallIds: ReadonlySet<string>,
+): ContentBlock[] {
 	const tag = message.role === "toolResult" ? "tool_result" : message.role;
 	const attrs =
 		message.role === "toolResult"
@@ -357,9 +429,10 @@ function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityC
 					break;
 				case "toolCall": {
 					const call = calls.get(part.id) ?? part;
+					const argsJson = formatReplayToolCallArguments(call.arguments, succeededToolCallIds.has(part.id));
 					blocks.push({
 						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${stableStringifyJson(call.arguments)}</tool_call>`,
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${argsJson}</tool_call>`,
 					});
 					break;
 				}

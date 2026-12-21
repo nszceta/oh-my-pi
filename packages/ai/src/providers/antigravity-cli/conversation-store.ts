@@ -80,8 +80,20 @@ export async function sweepConversations(root: string, now = Date.now()): Promis
 	}
 }
 
+/** Inspection result describing whether a recorded checkpoint can be restored in place or forked. */
+export interface ConversationRestoreInfo {
+	state: "tip" | "rewind";
+	isLatestCheckpoint: boolean;
+	ownedBySession: boolean;
+}
+
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
-export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
+export function readConversationCheckpoint(
+	geminiDir: string,
+	id: string,
+	digest: string,
+	ownerSessionId?: string,
+): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
 	const db = openSqliteReader(store);
@@ -97,8 +109,64 @@ export function readConversationCheckpoint(geminiDir: string, id: string, digest
 	} finally {
 		db.close();
 	}
-	appendCheckpointRecord(geminiDir, id, { digest, checkpoint, fingerprint });
+	appendCheckpointRecord(geminiDir, id, {
+		digest,
+		checkpoint,
+		fingerprint,
+		...(typeof ownerSessionId === "string" && ownerSessionId.length > 0 ? { ownerSessionId } : {}),
+	});
 	return checkpoint;
+}
+
+/**
+ * Validate a recorded checkpoint against its source store and report its tip/rewind position,
+ * whether any later committed checkpoint exists for the store, and whether `ownerSessionId`
+ * matches the session that recorded it.
+ */
+export function inspectConversationRestore(
+	geminiDir: string,
+	sourceId: string,
+	checkpoint: AntigravityCliCheckpoint,
+	digest: string,
+	ownerSessionId?: string,
+): ConversationRestoreInfo {
+	assertCheckpoint(checkpoint);
+	const store = conversationStorePath(geminiDir, sourceId);
+	const recorded = DIGEST.test(digest)
+		? readRecordedCheckpoint(geminiDir, sourceId, store, checkpoint, digest)
+		: undefined;
+	if (!recorded) {
+		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
+	}
+	const { record, isLatestCheckpoint } = recorded;
+	const source = openSqliteReader(store);
+	let state: "tip" | "rewind";
+	try {
+		state = source.transaction(() => {
+			assertIdentity(source, sourceId);
+			const current = highWaterMarks(source);
+			if (
+				checkpoint.steps > current.steps ||
+				checkpoint.generations > current.generations ||
+				checkpoint.executions > current.executions
+			) {
+				throw new Error("Antigravity CLI checkpoint exceeds its conversation store");
+			}
+			if (prefixFingerprint(source, checkpoint) !== record.fingerprint) {
+				throw new Error("Antigravity CLI checkpoint history no longer matches its recorded state");
+			}
+			return checkpoint.steps === current.steps &&
+				checkpoint.generations === current.generations &&
+				checkpoint.executions === current.executions
+				? "tip"
+				: "rewind";
+		})();
+	} finally {
+		source.close();
+	}
+	const ownedBySession =
+		typeof ownerSessionId === "string" && ownerSessionId.length > 0 && record.ownerSessionId === ownerSessionId;
+	return { state, isLatestCheckpoint, ownedBySession };
 }
 
 /**
@@ -112,17 +180,37 @@ export function inspectConversationCheckpoint(
 	checkpoint: AntigravityCliCheckpoint,
 	digest: string,
 ): "tip" | "rewind" {
-	assertCheckpoint(checkpoint);
-	const store = conversationStorePath(geminiDir, sourceId);
-	const fingerprint = recordedFingerprint(geminiDir, sourceId, store, checkpoint, digest);
-	if (!DIGEST.test(digest) || !fingerprint) {
+	return inspectConversationRestore(geminiDir, sourceId, checkpoint, digest).state;
+}
+
+/**
+ * Truncate trailing uncommitted rows from a conversation store in place back to its latest
+ * recorded checkpoint, preserving conversation identity and ancestor references so Gemini's
+ * server-side prompt cache stays warm. Refuses to truncate if any later committed checkpoint exists.
+ */
+export function truncateConversationInPlace(
+	geminiDir: string,
+	id: string,
+	at: { checkpoint: AntigravityCliCheckpoint; digest: string },
+): void {
+	assertCheckpoint(at.checkpoint);
+	const store = conversationStorePath(geminiDir, id);
+	const recorded = DIGEST.test(at.digest)
+		? readRecordedCheckpoint(geminiDir, id, store, at.checkpoint, at.digest)
+		: undefined;
+	if (!recorded) {
 		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
 	}
-	const source = openSqliteReader(store);
+	if (!recorded.isLatestCheckpoint) {
+		throw new Error("Antigravity CLI checkpoint has a later committed checkpoint and cannot be truncated in place");
+	}
+	const { checkpoint } = at;
+	const db = new Database(store, { readwrite: true, create: false });
 	try {
-		return source.transaction(() => {
-			assertIdentity(source, sourceId);
-			const current = highWaterMarks(source);
+		db.run("PRAGMA busy_timeout = 3000");
+		db.transaction(() => {
+			assertIdentity(db, id);
+			const current = highWaterMarks(db);
 			if (
 				checkpoint.steps > current.steps ||
 				checkpoint.generations > current.generations ||
@@ -130,18 +218,21 @@ export function inspectConversationCheckpoint(
 			) {
 				throw new Error("Antigravity CLI checkpoint exceeds its conversation store");
 			}
-			if (prefixFingerprint(source, checkpoint) !== fingerprint) {
+			if (prefixFingerprint(db, checkpoint) !== recorded.record.fingerprint) {
 				throw new Error("Antigravity CLI checkpoint history no longer matches its recorded state");
 			}
-			return checkpoint.steps === current.steps &&
-				checkpoint.generations === current.generations &&
-				checkpoint.executions === current.executions
-				? "tip"
-				: "rewind";
+			db.run("DELETE FROM steps WHERE idx >= ?", [checkpoint.steps]);
+			db.run("DELETE FROM gen_metadata WHERE idx >= ?", [checkpoint.generations]);
+			db.run("DELETE FROM executor_metadata WHERE idx >= ?", [checkpoint.executions]);
+			if (hasTable(db, "battle_mode_infos")) {
+				db.run("DELETE FROM battle_mode_infos");
+			}
 		})();
+		db.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	} finally {
-		source.close();
+		db.close();
 	}
+	rmSync(`${store}.ledger`, { force: true });
 }
 
 /**
@@ -161,8 +252,10 @@ export function forkConversation(
 	let fingerprint: string | undefined;
 	if (at) {
 		assertCheckpoint(at.checkpoint);
-		fingerprint = recordedFingerprint(from, sourceId, store, at.checkpoint, at.digest);
-		if (!DIGEST.test(at.digest) || !fingerprint) {
+		fingerprint = DIGEST.test(at.digest)
+			? readRecordedCheckpoint(from, sourceId, store, at.checkpoint, at.digest)?.record.fingerprint
+			: undefined;
+		if (!fingerprint) {
 			throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
 		}
 	}
@@ -346,11 +439,14 @@ function vacuumInto(store: string, id: string, target: string): void {
 	}
 }
 
-function appendCheckpointRecord(
-	geminiDir: string,
-	id: string,
-	record: { digest: string; checkpoint: AntigravityCliCheckpoint; fingerprint: string },
-): void {
+interface RecordedCheckpoint {
+	digest: string;
+	checkpoint: AntigravityCliCheckpoint;
+	fingerprint: string;
+	ownerSessionId?: string;
+}
+
+function appendCheckpointRecord(geminiDir: string, id: string, record: RecordedCheckpoint): void {
 	const file = checkpointRecordPath(geminiDir, id);
 	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 	appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
@@ -398,13 +494,53 @@ function hasTable(db: Database, name: string): boolean {
 	);
 }
 
-function recordedFingerprint(
+function parseCheckpointRecord(line: string): RecordedCheckpoint | undefined {
+	if (!line) return undefined;
+	let record: unknown;
+	try {
+		record = JSON.parse(line);
+	} catch {
+		/* An incomplete trailing record is not a checkpoint. */
+		return undefined;
+	}
+	if (
+		!isRecord(record) ||
+		typeof record.digest !== "string" ||
+		!DIGEST.test(record.digest) ||
+		!isRecord(record.checkpoint) ||
+		typeof record.fingerprint !== "string" ||
+		!record.fingerprint.startsWith(FINGERPRINT_PREFIX)
+	) {
+		return undefined;
+	}
+	const { steps, generations, executions } = record.checkpoint;
+	if (
+		typeof steps !== "number" ||
+		typeof generations !== "number" ||
+		typeof executions !== "number" ||
+		![steps, generations, executions].every(count => Number.isSafeInteger(count) && count > 0)
+	) {
+		return undefined;
+	}
+	const ownerSessionId =
+		typeof record.ownerSessionId === "string" && record.ownerSessionId.length > 0 ? record.ownerSessionId : undefined;
+	return {
+		digest: record.digest,
+		checkpoint: { steps, generations, executions },
+		fingerprint: record.fingerprint,
+		...(ownerSessionId ? { ownerSessionId } : {}),
+	};
+}
+
+function readRecordedCheckpoint(
 	geminiDir: string,
 	id: string,
 	store: string,
 	checkpoint: AntigravityCliCheckpoint,
 	digest: string,
-): string | undefined {
+): { record: RecordedCheckpoint; isLatestCheckpoint: boolean } | undefined {
+	let matched: RecordedCheckpoint | undefined;
+	let hasLater = false;
 	for (const candidate of [checkpointRecordPath(geminiDir, id), `${store}.checkpoints`]) {
 		let records: string;
 		try {
@@ -414,28 +550,27 @@ function recordedFingerprint(
 		}
 		const lines = records.split("\n");
 		for (let index = lines.length - 1; index >= 0; index--) {
-			try {
-				const record: unknown = JSON.parse(lines[index]!);
-				if (
-					!isRecord(record) ||
-					record.digest !== digest ||
-					!isRecord(record.checkpoint) ||
-					typeof record.fingerprint !== "string" ||
-					!record.fingerprint.startsWith(FINGERPRINT_PREFIX)
-				)
-					continue;
-				if (
-					record.checkpoint.steps === checkpoint.steps &&
-					record.checkpoint.generations === checkpoint.generations &&
-					record.checkpoint.executions === checkpoint.executions
-				)
-					return record.fingerprint;
-			} catch {
-				/* An incomplete trailing record is not a checkpoint. */
+			const record = parseCheckpointRecord(lines[index]!);
+			if (!record) continue;
+			if (
+				record.checkpoint.steps > checkpoint.steps ||
+				record.checkpoint.generations > checkpoint.generations ||
+				record.checkpoint.executions > checkpoint.executions
+			) {
+				hasLater = true;
+			}
+			if (
+				!matched &&
+				record.digest === digest &&
+				record.checkpoint.steps === checkpoint.steps &&
+				record.checkpoint.generations === checkpoint.generations &&
+				record.checkpoint.executions === checkpoint.executions
+			) {
+				matched = record;
 			}
 		}
 	}
-	return undefined;
+	return matched ? { record: matched, isLatestCheckpoint: !hasLater } : undefined;
 }
 
 function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {
