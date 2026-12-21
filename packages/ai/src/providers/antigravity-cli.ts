@@ -240,6 +240,7 @@ async function runStep(
 	await stageAgyCredentials(options.apiKey, directory);
 	const stepOptions = {
 		geminiDir: directory,
+		sessionId: options.sessionId,
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,

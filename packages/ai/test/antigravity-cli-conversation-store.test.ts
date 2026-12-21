@@ -10,9 +10,11 @@ import {
 	conversationStorePath,
 	forkConversation,
 	inspectConversationCheckpoint,
+	inspectConversationRestore,
 	readConversationCheckpoint,
 	readLedger,
 	sweepConversations,
+	truncateConversationInPlace,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -309,6 +311,196 @@ describe("antigravity-cli conversation-store checkpoints", () => {
 		expect(() => inspectConversationCheckpoint(geminiDir, conversationId, checkpoint, digest)).toThrow(
 			"exceeds its conversation store",
 		);
+	});
+
+	it("persists ownerSessionId and reports ownedBySession only for matching non-empty session ids", () => {
+		const geminiDir = makeGeminiDir();
+		const { conversationId } = seedConversationDb({ geminiDir });
+		const ownedDigest = digestFor("owned-turn");
+		const ownedCheckpoint = readConversationCheckpoint(geminiDir, conversationId, ownedDigest, "session-alpha");
+
+		const checkpointFile = path.join(geminiDir, "omp-checkpoints", `${conversationId}.jsonl`);
+		const lines = fs.readFileSync(checkpointFile, "utf8").trim().split("\n");
+		expect(JSON.parse(lines[0]!).ownerSessionId).toBe("session-alpha");
+
+		expect(
+			inspectConversationRestore(geminiDir, conversationId, ownedCheckpoint, ownedDigest, "session-alpha"),
+		).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: true,
+		});
+		expect(
+			inspectConversationRestore(geminiDir, conversationId, ownedCheckpoint, ownedDigest, "session-beta"),
+		).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: false,
+		});
+		expect(inspectConversationRestore(geminiDir, conversationId, ownedCheckpoint, ownedDigest, "")).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: false,
+		});
+		expect(inspectConversationRestore(geminiDir, conversationId, ownedCheckpoint, ownedDigest)).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: false,
+		});
+
+		// Legacy / unowned checkpoint without ownerSessionId remains valid and reports ownedBySession: false.
+		const legacy = seedConversationDb({ geminiDir });
+		const legacyDigest = digestFor("legacy-unowned");
+		const legacyCheckpoint = readConversationCheckpoint(geminiDir, legacy.conversationId, legacyDigest, "");
+		const legacyFile = path.join(geminiDir, "omp-checkpoints", `${legacy.conversationId}.jsonl`);
+		expect("ownerSessionId" in JSON.parse(fs.readFileSync(legacyFile, "utf8").trim())).toBe(false);
+		expect(
+			inspectConversationRestore(geminiDir, legacy.conversationId, legacyCheckpoint, legacyDigest, "session-alpha"),
+		).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: false,
+		});
+	});
+
+	it("reports isLatestCheckpoint false whenever a later committed checkpoint exists", () => {
+		const geminiDir = makeGeminiDir();
+		const { conversationId, storePath } = seedConversationDb({ geminiDir });
+		const digest1 = digestFor("turn-1");
+		const checkpoint1 = readConversationCheckpoint(geminiDir, conversationId, digest1, "session-1");
+
+		// Uncommitted rows past checkpoint1 do not introduce a later checkpoint.
+		const db = new Database(storePath);
+		try {
+			db.run("INSERT INTO steps (idx, step_type, data) VALUES (2, 30, ?)", [Buffer.from("step-2")]);
+			db.run("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)", [Buffer.from("gen-1")]);
+			db.run("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)", [Buffer.from("exec-1")]);
+		} finally {
+			db.close();
+		}
+		expect(inspectConversationRestore(geminiDir, conversationId, checkpoint1, digest1, "session-1")).toEqual({
+			state: "rewind",
+			isLatestCheckpoint: true,
+			ownedBySession: true,
+		});
+
+		// Recording a second committed checkpoint marks checkpoint1 as no longer latest.
+		const digest2 = digestFor("turn-2");
+		const checkpoint2 = readConversationCheckpoint(geminiDir, conversationId, digest2, "session-1");
+		expect(inspectConversationRestore(geminiDir, conversationId, checkpoint1, digest1, "session-1")).toEqual({
+			state: "rewind",
+			isLatestCheckpoint: false,
+			ownedBySession: true,
+		});
+		expect(inspectConversationRestore(geminiDir, conversationId, checkpoint2, digest2, "session-1")).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: true,
+		});
+	});
+
+	it("truncates uncommitted trailing rows in place, preserves identity/metadata/refs, removes stale ledger, and refuses when a later checkpoint exists", () => {
+		const geminiDir = makeGeminiDir();
+		const metadataBlob = concatBytes([pbString(1, "workspace-root"), pbString(6, "kept-id")]);
+		const parentRef = encodeParentRef({
+			trajectoryId: crypto.randomUUID(),
+			stepIndex: 0,
+			trajectoryType: 7,
+			stepType: 10,
+			referenceType: 2,
+			conversationId: crypto.randomUUID(),
+		});
+		const { conversationId, trajectoryId, storePath } = seedConversationDb({
+			geminiDir,
+			parentReferences: [{ idx: 0, data: parentRef }],
+			battleModeInfos: [{ idx: 0, data: Buffer.from("battle-0") }],
+			metadataBlob,
+		});
+		const digest1 = digestFor("turn-1");
+		const checkpoint1 = readConversationCheckpoint(geminiDir, conversationId, digest1, "session-1");
+
+		// Simulate an aborted/errored turn leaving trailing uncommitted rows and a stale ledger.
+		const db = new Database(storePath);
+		try {
+			db.run("INSERT INTO steps (idx, step_type, data) VALUES (2, 30, ?), (3, 40, ?)", [
+				Buffer.from("uncommitted-step-2"),
+				Buffer.from("uncommitted-step-3"),
+			]);
+			db.run("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)", [Buffer.from("uncommitted-gen-1")]);
+			db.run("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)", [Buffer.from("uncommitted-exec-1")]);
+			db.run("INSERT INTO battle_mode_infos (idx, data) VALUES (1, ?)", [Buffer.from("battle-1")]);
+		} finally {
+			db.close();
+		}
+		appendLedger(
+			geminiDir,
+			conversationId,
+			{ entries: [{ role: "user", digest: digestFor("stale"), exactDigest: digestFor("stale") }] },
+			0,
+		);
+		expect(fs.existsSync(`${storePath}.ledger`)).toBe(true);
+		expect(inspectConversationRestore(geminiDir, conversationId, checkpoint1, digest1, "session-1")).toEqual({
+			state: "rewind",
+			isLatestCheckpoint: true,
+			ownedBySession: true,
+		});
+
+		truncateConversationInPlace(geminiDir, conversationId, { checkpoint: checkpoint1, digest: digest1 });
+
+		// Stale ledger removed and restore inspection now sees tip.
+		expect(fs.existsSync(`${storePath}.ledger`)).toBe(false);
+		expect(readLedger(geminiDir, conversationId)).toBeUndefined();
+		expect(inspectConversationRestore(geminiDir, conversationId, checkpoint1, digest1, "session-1")).toEqual({
+			state: "tip",
+			isLatestCheckpoint: true,
+			ownedBySession: true,
+		});
+
+		// Verify DB contents: identity, metadata blob, and parent_references preserved; trailing rows + battle_mode_infos cleared.
+		const after = new Database(storePath, { readonly: true });
+		try {
+			expect(after.query("SELECT cascade_id, trajectory_id FROM trajectory_meta").all()).toEqual([
+				{ cascade_id: conversationId, trajectory_id: trajectoryId },
+			]);
+			expect(after.query("SELECT idx FROM steps ORDER BY idx").all()).toEqual([{ idx: 0 }, { idx: 1 }]);
+			expect(after.query("SELECT idx FROM gen_metadata ORDER BY idx").all()).toEqual([{ idx: 0 }]);
+			expect(after.query("SELECT idx FROM executor_metadata ORDER BY idx").all()).toEqual([{ idx: 0 }]);
+			expect(after.query("SELECT idx FROM battle_mode_infos").all()).toEqual([]);
+			expect(after.query("SELECT idx, data FROM parent_references ORDER BY idx").all()).toEqual([
+				{ idx: 0, data: parentRef },
+			]);
+			expect(after.query("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get()).toEqual({
+				data: metadataBlob,
+			});
+		} finally {
+			after.close();
+		}
+
+		// Now commit a later turn checkpoint: truncating back to checkpoint1 must throw and leave DB intact.
+		const dbLater = new Database(storePath);
+		try {
+			dbLater.run("INSERT INTO steps (idx, step_type, data) VALUES (2, 30, ?)", [Buffer.from("committed-step-2")]);
+			dbLater.run("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)", [Buffer.from("committed-gen-1")]);
+			dbLater.run("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)", [Buffer.from("committed-exec-1")]);
+		} finally {
+			dbLater.close();
+		}
+		readConversationCheckpoint(geminiDir, conversationId, digestFor("turn-2"), "session-1");
+
+		expect(() =>
+			truncateConversationInPlace(geminiDir, conversationId, { checkpoint: checkpoint1, digest: digest1 }),
+		).toThrow("later committed checkpoint");
+
+		const stillIntact = new Database(storePath, { readonly: true });
+		try {
+			expect(stillIntact.query("SELECT idx FROM steps ORDER BY idx").all()).toEqual([
+				{ idx: 0 },
+				{ idx: 1 },
+				{ idx: 2 },
+			]);
+		} finally {
+			stillIntact.close();
+		}
 	});
 });
 

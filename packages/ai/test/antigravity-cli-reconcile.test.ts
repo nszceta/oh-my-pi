@@ -5,6 +5,8 @@ import {
 	chunkInputBlocks,
 	ledgerEntries,
 	planTurn,
+	REPLAY_TOOL_CALL_ARGS_MAX_BYTES,
+	REPLAY_TOOL_CALL_FIELD_MAX_BYTES,
 	replayPrompts,
 	toolResultDelivery,
 	transcriptDigest,
@@ -520,6 +522,227 @@ describe("antigravity-cli replayPrompts", () => {
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "## End of earlier conversation" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
 		expect(blocks.some(block => block.type === "text" && block.text.includes("latest user request"))).toBe(false);
+	});
+
+	it("elides oversized succeeded write_file content while keeping metadata and staying in one chunk", () => {
+		const codeContent = "export const line = 'payload';\n".repeat(2_900); // ~89.9 KB
+		const codeBytes = Buffer.byteLength(codeContent, "utf8");
+		expect(codeBytes).toBeGreaterThan(85 * 1024);
+
+		const agyCall = {
+			name: "write_file",
+			arguments: {
+				TargetFile: "/repo/src/large.ts",
+				CodeContent: codeContent,
+				Overwrite: true,
+				toolSummary: "Write large module",
+			},
+		};
+		const prompts = replayPrompts(
+			[
+				user("create large.ts"),
+				agyStep(
+					{ type: "toolCall", id: "agy_write", name: "write", arguments: { path: "/repo/src/large.ts" } },
+					agyCall,
+				),
+				toolResultMessage("agy_write", "Wrote file", { toolName: "write" }),
+				assistantMessage([{ type: "text", text: "Created large.ts." }], {
+					api: "antigravity-acp",
+					stopReason: "stop",
+				}),
+				user("continue"),
+			],
+			{ chunkBytes: 8 * 1024 },
+		);
+
+		expect(prompts).toHaveLength(1);
+		const blocks = prompts[0]!;
+		const toolCallBlock = blocks.find(block => block.type === "text" && block.text.startsWith("<tool_call "));
+		expect(toolCallBlock?.type).toBe("text");
+		const serializedArgs =
+			toolCallBlock?.type === "text"
+				? /^<tool_call [^>]+>(.*)<\/tool_call>$/s.exec(toolCallBlock.text)?.[1]
+				: undefined;
+		expect(serializedArgs).toBeDefined();
+		expect(Buffer.byteLength(serializedArgs!, "utf8")).toBeLessThanOrEqual(REPLAY_TOOL_CALL_ARGS_MAX_BYTES);
+
+		expect(replayedTools(blocks)).toEqual([
+			[
+				"tool_call",
+				"agy_write",
+				"write_file",
+				{
+					TargetFile: "/repo/src/large.ts",
+					CodeContent: `[omitted ${codeBytes} bytes; tool call already succeeded]`,
+					Overwrite: true,
+					toolSummary: "Write large module",
+				},
+			],
+			["tool_result", "agy_write", "write_file", undefined],
+		]);
+	});
+
+	it("elides oversized nested strings in succeeded edit_file arguments while keeping Path", () => {
+		const bigTarget = `// old\n${"a".repeat(3_000)}`;
+		const bigReplacement = `// new\n${"b".repeat(3_500)}`;
+		const targetBytes = Buffer.byteLength(bigTarget, "utf8");
+		const replacementBytes = Buffer.byteLength(bigReplacement, "utf8");
+
+		const agyCall = {
+			name: "edit_file",
+			arguments: {
+				Path: "/repo/src/module.ts",
+				Edits: [
+					{ Target: bigTarget, Replacement: bigReplacement },
+					{ Target: "short old", Replacement: "short new" },
+				],
+			},
+		};
+		const prompts = replayPrompts([
+			user("refactor module.ts"),
+			agyStep(
+				{ type: "toolCall", id: "agy_edit", name: "edit", arguments: { path: "/repo/src/module.ts" } },
+				agyCall,
+			),
+			toolResultMessage("agy_edit", "Applied edits", { toolName: "edit" }),
+			user("next"),
+		]);
+
+		expect(prompts).toHaveLength(1);
+		expect(replayedTools(prompts[0]!)).toEqual([
+			[
+				"tool_call",
+				"agy_edit",
+				"edit_file",
+				{
+					Path: "/repo/src/module.ts",
+					Edits: [
+						{
+							Target: `[omitted ${targetBytes} bytes; tool call already succeeded]`,
+							Replacement: `[omitted ${replacementBytes} bytes; tool call already succeeded]`,
+						},
+						{ Target: "short old", Replacement: "short new" },
+					],
+				},
+			],
+			["tool_result", "agy_edit", "edit_file", undefined],
+		]);
+	});
+
+	it("preserves full arguments verbatim for oversized failed and pending tool calls", () => {
+		const failedContent = "f".repeat(6_000);
+		const pendingContent = "p".repeat(6_000);
+
+		const failedCall = {
+			name: "write_file",
+			arguments: { TargetFile: "/repo/fail.ts", CodeContent: failedContent },
+		};
+		const pendingCall = {
+			name: "write_file",
+			arguments: { TargetFile: "/repo/pending.ts", CodeContent: pendingContent },
+		};
+
+		const prompts = replayPrompts([
+			user("write files"),
+			agyStep({ type: "toolCall", id: "agy_fail", name: "write", arguments: { path: "/repo/fail.ts" } }, failedCall),
+			toolResultMessage("agy_fail", "permission denied", { toolName: "write", isError: true }),
+			agyStep(
+				{ type: "toolCall", id: "agy_pending", name: "write", arguments: { path: "/repo/pending.ts" } },
+				pendingCall,
+			),
+		]);
+
+		expect(prompts).toHaveLength(1);
+		expect(replayedTools(prompts[0]!)).toEqual([
+			["tool_call", "agy_fail", "write_file", failedCall.arguments],
+			["tool_result", "agy_fail", "write_file", undefined],
+			["tool_call", "agy_pending", "write_file", pendingCall.arguments],
+		]);
+	});
+
+	it("preserves full arguments verbatim for succeeded tool calls within REPLAY_TOOL_CALL_ARGS_MAX_BYTES", () => {
+		const mediumContent = "m".repeat(REPLAY_TOOL_CALL_FIELD_MAX_BYTES + 1_000);
+		const agyCall = {
+			name: "write_file",
+			arguments: { TargetFile: "/repo/small.ts", CodeContent: mediumContent },
+		};
+		expect(Buffer.byteLength(JSON.stringify(agyCall.arguments), "utf8")).toBeLessThanOrEqual(
+			REPLAY_TOOL_CALL_ARGS_MAX_BYTES,
+		);
+
+		const prompts = replayPrompts([
+			user("write small.ts"),
+			agyStep({ type: "toolCall", id: "agy_small", name: "write", arguments: { path: "/repo/small.ts" } }, agyCall),
+			toolResultMessage("agy_small", "ok", { toolName: "write" }),
+			user("done"),
+		]);
+
+		expect(prompts).toHaveLength(1);
+		expect(replayedTools(prompts[0]!)).toEqual([
+			["tool_call", "agy_small", "write_file", agyCall.arguments],
+			["tool_result", "agy_small", "write_file", undefined],
+		]);
+	});
+
+	it("bounds succeeded tool calls with many small array items or scalars to REPLAY_TOOL_CALL_ARGS_MAX_BYTES", () => {
+		const manyItemsCall = {
+			name: "batch_tool",
+			arguments: {
+				Path: "/repo/index.ts",
+				StartLine: 1,
+				Overwrite: false,
+				Items: Array.from({ length: 300 }, (_, i) => `item-${String(i).padStart(3, "0")}-short-entry`),
+			},
+		};
+		const manyScalarsArgs: Record<string, unknown> = {};
+		for (let i = 0; i < 200; i++) {
+			manyScalarsArgs[`field_${String(i).padStart(3, "0")}`] = "s".repeat(30);
+		}
+		const manyScalarsCall = { name: "wide_tool", arguments: manyScalarsArgs };
+
+		const prompts = replayPrompts([
+			user("run batch"),
+			agyStep({ type: "toolCall", id: "agy_items", name: "batch_tool", arguments: {} }, manyItemsCall),
+			toolResultMessage("agy_items", "ok", { toolName: "batch_tool" }),
+			agyStep({ type: "toolCall", id: "agy_scalars", name: "wide_tool", arguments: {} }, manyScalarsCall),
+			toolResultMessage("agy_scalars", "ok", { toolName: "wide_tool" }),
+			user("continue"),
+		]);
+
+		expect(prompts).toHaveLength(1);
+		const blocks = prompts[0]!;
+		const toolCallBlocks = blocks.filter(
+			(block): block is Extract<ContentBlock, { type: "text" }> =>
+				block.type === "text" && block.text.startsWith("<tool_call "),
+		);
+		expect(toolCallBlocks).toHaveLength(2);
+		for (const block of toolCallBlocks) {
+			const argsJson = /^<tool_call [^>]+>(.*)<\/tool_call>$/s.exec(block.text)?.[1];
+			expect(argsJson).toBeDefined();
+			expect(Buffer.byteLength(argsJson!, "utf8")).toBeLessThanOrEqual(REPLAY_TOOL_CALL_ARGS_MAX_BYTES);
+		}
+
+		const tools = replayedTools(blocks);
+		const itemsReplayed = tools.find(entry => entry[0] === "tool_call" && entry[1] === "agy_items")?.[3] as Record<
+			string,
+			unknown
+		>;
+		expect(itemsReplayed).toMatchObject({
+			Path: "/repo/index.ts",
+			StartLine: 1,
+			Overwrite: false,
+			_note: "tool call already succeeded",
+		});
+		expect(typeof itemsReplayed._omittedBytes).toBe("number");
+		expect(itemsReplayed._omittedBytes as number).toBeGreaterThan(REPLAY_TOOL_CALL_ARGS_MAX_BYTES);
+		expect("Items" in itemsReplayed).toBe(false);
+
+		const scalarsReplayed = tools.find(
+			entry => entry[0] === "tool_call" && entry[1] === "agy_scalars",
+		)?.[3] as Record<string, unknown>;
+		expect(Object.keys(scalarsReplayed).sort()).toEqual(["_note", "_omittedBytes"]);
+		expect(scalarsReplayed._note).toBe("tool call already succeeded");
+		expect(scalarsReplayed._omittedBytes as number).toBeGreaterThan(REPLAY_TOOL_CALL_ARGS_MAX_BYTES);
 	});
 });
 
